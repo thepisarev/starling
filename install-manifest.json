@@ -1,0 +1,142 @@
+[
+  {
+    "source": "config/settings.json",
+    "install": ".claude/settings.json"
+  },
+  {
+    "source": "bin/starling",
+    "install": ".local/bin/starling"
+  },
+  {
+    "source": "libexec/starling-session-run",
+    "install": ".local/libexec/starling-session-run"
+  },
+  {
+    "source": "bin/starling-telegram-send",
+    "install": ".local/bin/starling-telegram-send"
+  },
+  {
+    "source": "config/tmux.conf",
+    "install": ".config/starling/tmux.conf"
+  },
+  {
+    "source": "config/starling.slice",
+    "install": ".config/systemd/user/starling.slice"
+  },
+  {
+    "source": "libexec/starling-hook",
+    "install": ".local/libexec/starling-hook"
+  },
+  {
+    "source": "libexec/starling-question-tmux",
+    "install": ".local/share/starling-telegram/app/starling-question-tmux"
+  },
+  {
+    "source": "bin/starling-bot-connect",
+    "install": ".local/bin/starling-bot-connect"
+  },
+  {
+    "source": "config/starling-telegram.service",
+    "install": ".config/systemd/user/starling-telegram.service"
+  },
+  {
+    "source": "requirements.txt",
+    "install": ".local/share/starling-telegram/app/requirements.txt"
+  },
+  {
+    "source": "starling/__init__.py",
+    "install": ".local/share/starling-telegram/app/starling/__init__.py"
+  },
+  {
+    "source": "starling/language_default.py",
+    "install": ".local/share/starling-telegram/app/starling/language_default.py"
+  },
+  {
+    "source": "starling/i18n.py",
+    "install": ".local/share/starling-telegram/app/starling/i18n.py"
+  },
+  {
+    "source": "starling/locale_core.py",
+    "install": ".local/share/starling-telegram/app/starling/locale_core.py"
+  },
+  {
+    "source": "starling/locale_sessions.py",
+    "install": ".local/share/starling-telegram/app/starling/locale_sessions.py"
+  },
+  {
+    "source": "starling/locale_controls.py",
+    "install": ".local/share/starling-telegram/app/starling/locale_controls.py"
+  },
+  {
+    "source": "starling/locale_notifications.py",
+    "install": ".local/share/starling-telegram/app/starling/locale_notifications.py"
+  },
+  {
+    "source": "starling/__main__.py",
+    "install": ".local/share/starling-telegram/app/starling/__main__.py"
+  },
+  {
+    "source": "starling/auto_mode.py",
+    "install": ".local/share/starling-telegram/app/starling/auto_mode.py"
+  },
+  {
+    "source": "starling/bot.py",
+    "install": ".local/share/starling-telegram/app/starling/bot.py"
+  },
+  {
+    "source": "starling/config.py",
+    "install": ".local/share/starling-telegram/app/starling/config.py"
+  },
+  {
+    "source": "starling/context_status.py",
+    "install": ".local/share/starling-telegram/app/starling/context_status.py"
+  },
+  {
+    "source": "starling/events.py",
+    "install": ".local/share/starling-telegram/app/starling/events.py"
+  },
+  {
+    "source": "starling/history.py",
+    "install": ".local/share/starling-telegram/app/starling/history.py"
+  },
+  {
+    "source": "starling/starling.py",
+    "install": ".local/share/starling-telegram/app/starling/starling.py"
+  },
+  {
+    "source": "starling/state.py",
+    "install": ".local/share/starling-telegram/app/starling/state.py"
+  },
+  {
+    "source": "starling/transcript.py",
+    "install": ".local/share/starling-telegram/app/starling/transcript.py"
+  },
+  {
+    "source": "starling/delivery.py",
+    "install": ".local/share/starling-telegram/app/starling/delivery.py"
+  },
+  {
+    "source": "starling/fast_send.py",
+    "install": ".local/share/starling-telegram/app/starling/fast_send.py"
+  },
+  {
+    "source": "starling/intake.py",
+    "install": ".local/share/starling-telegram/app/starling/intake.py"
+  },
+  {
+    "source": "starling/lost_messages.py",
+    "install": ".local/share/starling-telegram/app/starling/lost_messages.py"
+  },
+  {
+    "source": "starling/message_ledger.py",
+    "install": ".local/share/starling-telegram/app/starling/message_ledger.py"
+  },
+  {
+    "source": "starling/outbound.py",
+    "install": ".local/share/starling-telegram/app/starling/outbound.py"
+  },
+  {
+    "source": "starling/voice.py",
+    "install": ".local/share/starling-telegram/app/starling/voice.py"
+  }
+]

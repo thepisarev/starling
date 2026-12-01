@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><title>Starling</title>
+<defs>
+<linearGradient id="feather" gradientUnits="userSpaceOnUse" x1="4" y1="23" x2="25" y2="35">
+  <stop stop-color="#7B5CFF"/>
+  <stop offset="1" stop-color="#2EC4B6"/>
+</linearGradient>
+</defs>
+<g transform="scale(8)"><path fill="#14161F" d="M7 51 21 36 8 9Q28 15 37 30L43 23Q48 18 53 23L61 24 53 28Q47 42 35 43L26 42Z"/>
+<path fill="url(#feather)" d="M4 23Q15 25 25 35L21 39Z"/></g>
+</svg>

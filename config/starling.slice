@@ -1,0 +1,6 @@
+[Unit]
+Description=Claude Code session processes
+
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes

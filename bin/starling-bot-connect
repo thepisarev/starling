@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+env_file="$HOME/.config/starling-telegram/env"
+store_only=0
+if [[ "${1:-}" == "--store-only" ]]; then
+    store_only=1
+elif (( $# )); then
+    echo "Usage: starling-bot-connect [--store-only]" >&2
+    exit 2
+fi
+mkdir -p "$(dirname "$env_file")"
+
+read -r -s -p "Токен бота из BotFather: " token
+printf '\n'
+[[ "$token" =~ ^[0-9]+:[A-Za-z0-9_-]{30,}$ ]] || {
+    echo "Токен не похож на Telegram Bot API token." >&2
+    exit 2
+}
+
+api_base=${TELEGRAM_API_BASE:-}
+if [[ -z ${TELEGRAM_API_BASE+x} && -f "$env_file" ]]; then
+    api_base=$(sed -n 's/^TELEGRAM_API_BASE=//p' "$env_file" | tail -n 1)
+fi
+if [[ -n "$api_base" ]]; then
+    if [[ "$api_base" =~ ^http://(localhost|127\.0\.0\.1)(:([0-9]+))?/?$ ]]; then
+        api_base="http://${BASH_REMATCH[1]}:${BASH_REMATCH[3]:-8081}"
+    else
+        echo "Для локального Bot API укажи http://127.0.0.1:PORT." >&2
+        exit 2
+    fi
+else
+    api_base=https://api.telegram.org
+fi
+response=$(
+    printf 'url = "%s/bot%s/getMe"\nsilent\nshow-error\nfail\n' "$api_base" "$token" \
+        | curl --config -
+) || {
+    echo "Telegram не принял токен." >&2
+    exit 1
+}
+identity=$(python3 -c '
+import json, re, sys
+reply = json.load(sys.stdin)
+bot = reply.get("result", {})
+name, bot_id = bot.get("username"), bot.get("id")
+if not (reply.get("ok") and bot.get("is_bot") is True
+        and isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_]+", name)
+        and type(bot_id) is int and bot_id > 0):
+    sys.exit("Telegram не вернул имя и ID бота.")
+print(name, bot_id)
+' <<<"$response") || exit 1
+read -r actual_username bot_id <<<"$identity"
+
+owner_id=${ALLOWED_USER_ID:-}
+if [[ -z "$owner_id" && -f "$env_file" ]]; then
+    owner_id=$(sed -n 's/^ALLOWED_USER_ID=//p' "$env_file" | tail -n 1)
+fi
+if [[ -z "$owner_id" ]]; then
+    read -r -p "Telegram ID владельца: " owner_id
+fi
+[[ "$owner_id" =~ ^[1-9][0-9]*$ ]] || {
+    echo "Укажи положительный числовой Telegram ID владельца." >&2
+    exit 2
+}
+
+tmp=$(mktemp "${env_file}.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+if [[ -f "$env_file" ]]; then
+    sed -E '/^(TELEGRAM_BOT_(TOKEN|USERNAME|ID)|TELEGRAM_API_BASE|ALLOWED_USER_ID)=/d' "$env_file" >"$tmp"
+fi
+if [[ "$api_base" != https://api.telegram.org ]]; then
+    printf 'TELEGRAM_API_BASE=%s\n' "$api_base" >>"$tmp"
+fi
+printf 'TELEGRAM_BOT_TOKEN=%s\nTELEGRAM_BOT_USERNAME=%s\nTELEGRAM_BOT_ID=%s\nALLOWED_USER_ID=%s\n' \
+    "$token" "$actual_username" "$bot_id" "$owner_id" >>"$tmp"
+chmod 600 "$tmp"
+mv "$tmp" "$env_file"
+trap - EXIT
+unset token response
+
+if (( store_only )); then
+    echo "Токен @${actual_username} проверен и сохранён. Сервис пока не запущен."
+    exit 0
+fi
+
+systemctl --user daemon-reload
+previous_invocation=$(systemctl --user show starling-telegram.service --property=InvocationID --value)
+systemctl --user enable starling-telegram.service
+# enable --now leaves an already running process on the old EnvironmentFile.
+# An explicit restart creates a new invocation and reloads the saved token.
+systemctl --user restart starling-telegram.service
+new_invocation=$(systemctl --user show starling-telegram.service --property=InvocationID --value)
+if [[ -z "$new_invocation" || "$new_invocation" == "$previous_invocation" ]]; then
+    echo "Токен сохранён, но новый процесс моста не подтверждён." >&2
+    exit 1
+fi
+sleep 2
+if ! systemctl --user is-active --quiet starling-telegram.service \
+    || [[ "$(systemctl --user show starling-telegram.service --property=InvocationID --value)" != "$new_invocation" ]]; then
+    echo "Токен сохранён, но мост не выдержал проверку после перезапуска." >&2
+    exit 1
+fi
+# Avoid `status`: it includes journal excerpts which may contain old secrets.
+echo "Мост перезапущен с новым токеном; новый процесс работает."
+echo
+echo "Готово. Открой Telegram: https://t.me/${actual_username}"

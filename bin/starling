@@ -1,0 +1,3584 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+starling_source=${BASH_SOURCE[0]}
+state_root="${STARLING_STATE_DIR:-$HOME/.local/state/starling}"
+state_dir="$state_root/sessions"
+socket_dir="$state_root/tmux"
+proc_root=/proc
+archive_dir="$state_root/archive"
+# Память о последней сессии — по окну, а не одна на всю машину.
+# Раньше второе окно перезаписывало её, и первое при обрыве уходило
+# в чужую сессию, выкидывая оттуда живого клиента.
+starling_client=${STARLING_CLIENT:-}
+starling_client=${starling_client//[^A-Za-z0-9_-]/}
+starling_machine=${STARLING_MACHINE:-}
+starling_machine=${starling_machine//[^A-Za-z0-9_-]/}
+global_attach_file="$state_root/last-attach"
+# Три слоя памяти: это окно, эта машина, вообще последняя. Без среднего слоя
+# «вернуться туда же» с ноутбука приводило бы в сессию, открытую с другого
+# компьютера, и отбирало бы её у живого окна.
+machine_attach_file="$global_attach_file${starling_machine:+@$starling_machine}"
+last_attach_file="$global_attach_file${starling_client:+.$starling_client}"
+runner="$HOME/.local/libexec/starling-session-run"
+host_file="$HOME/.local/libexec/starling-host.sh"
+if [[ -f "$(dirname "$starling_source")/starling-host.sh" ]]; then
+    host_file="$(dirname "$starling_source")/starling-host.sh"
+fi
+if [[ -f "$host_file" ]]; then
+    source "$host_file"
+fi
+workspaces="$HOME/workspaces"
+worktrees="$HOME/worktrees"
+session_claude_args=()
+
+owner_dir="$state_root/attach-owner"
+# Snapshot-only mode is used by acceptance to observe the live registry without
+# creating directories/locks, changing permissions or archiving owner sessions.
+if [[ "${STARLING_READ_ONLY:-0}" != 1 ]]; then
+    mkdir -p "$state_dir" "$socket_dir" "$archive_dir" "$owner_dir"
+    chmod 700 "$state_root" "$state_dir" "$socket_dir" "$archive_dir" "$owner_dir"
+fi
+
+valid_session_id() {
+    [[ "${1:-}" =~ ^s-[A-Za-z0-9._-]+$ ]]
+}
+
+ensure_delivery_receipt_dir() {
+    local root=${1:?state root is required} session_id=${2:?session id is required}
+    valid_session_id "$session_id" || {
+        echo "Invalid delivery receipt session id: $session_id" >&2
+        return 2
+    }
+    if ! send_python - "$root" "$session_id" <<'PY'
+import os
+import stat
+import sys
+
+root, session_id = sys.argv[1:]
+flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+opened = []
+
+def pin(path, *, dir_fd=None):
+    descriptor = os.open(path, flags, dir_fd=dir_fd)
+    opened.append(descriptor)
+    info = os.fstat(descriptor)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        raise RuntimeError(f"unsafe delivery receipt directory: {path}")
+    os.fchmod(descriptor, 0o700)
+    if stat.S_IMODE(os.fstat(descriptor).st_mode) != 0o700:
+        raise RuntimeError(f"delivery receipt directory is not mode 0700: {path}")
+    return descriptor
+
+def child(parent, name):
+    try:
+        os.mkdir(name, 0o700, dir_fd=parent)
+    except FileExistsError:
+        pass
+    return pin(name, dir_fd=parent)
+
+try:
+    state = pin(root)
+    deliveries = child(state, "deliveries")
+    child(deliveries, session_id)
+except OSError as error:
+    raise SystemExit(f"cannot safely create delivery receipt directory: {error}")
+except RuntimeError as error:
+    raise SystemExit(str(error))
+finally:
+    for descriptor in reversed(opened):
+        os.close(descriptor)
+PY
+    then
+        return 65
+    fi
+}
+
+# tmux refuses even non-interactive queries when stdin is a terminal whose
+# terminfo entry is unavailable on the server (for example xterm-ghostty).
+if [[ -t 0 ]] && ! infocmp "${TERM:-}" >/dev/null 2>&1; then
+    export TERM=xterm-256color
+fi
+
+socket_path() {
+    valid_session_id "$1" || { echo "Invalid session id: $1" >&2; return 2; }
+    printf '%s/%s.sock\n' "$socket_dir" "$1"
+}
+
+usage() {
+    cat <<'EOF'
+Usage:
+  starling                         open a login shell in ~/workspaces
+  starling run [claude options]    run Claude in the current directory
+  starling new [--detach] [--json] [--same-dir|--worktree] [--base current|default|REF] <project|path> [title...] [-- claude-options...]
+  starling list [--json] [--active]
+  starling prune                   archive old stopped same-dir metadata
+  starling inspect [--json] [--metadata] <id|title>
+                              --metadata skips terminal capture and omits tui
+  starling classify-tui <id|title>  classify the visible Claude TUI
+  starling send <id|title>         read one prompt from stdin
+  starling resume-choice <id|title> <summary|full|resume|new|cancel>
+  starling focus-composer <id|title>
+  starling model-switch-choice <id> <yes|no> --expected-target <display-name>
+  starling control-send <id|title> safely submit /model, /effort or /compact
+  starling send-recover [id]      recover abandoned prompt input without resending
+  starling auto-mode-not-now <id> close the exact optional setup dialog
+  starling control-recover [id]   recover abandoned control input under its send lock
+  starling question-popup <id|title> <event-id> show pending question in attached tmux
+  starling key <id|title> <key>    send Escape/Enter/Up/Down
+  starling interrupt <id|title>
+  starling capture <id|title> [lines]
+  starling attach [id|title]
+  starling rename <id|title> <new title...>
+  starling peek <id|title>
+  starling stop <id|title>
+  starling status
+  starling doctor                  validate sessions, tmux sockets and pressure
+  starling bot [on|off|status]
+  starling shell                   print the current shell context
+EOF
+    if [[ -n "${host_usage:-}" ]]; then
+        printf '%s\n' "$host_usage"
+    fi
+}
+
+active_ids() {
+    local meta id
+    shopt -s nullglob
+    for meta in "$state_dir"/*.json; do
+        id=$(jq -r .id "$meta")
+        valid_session_id "$id" || continue
+        if systemctl --user is-active --quiet "starling-${id}.service"; then
+            printf '%s\n' "$id"
+        fi
+    done
+}
+
+# tmux 3.4 moves panes into a tmux-spawn scope, but their tmux server stays in the
+# session unit: climb to the first ancestor in a unit. Asking tmux is not safe here:
+# a hung server keeps the client's stdout, so a $(tmux ...) reader never gets EOF.
+starling_id_for_registry() {
+    local registry=$1 pid started info mapped_id step
+    local -a fields
+    pid=$(jq -r '.pid // empty' "$registry" 2>/dev/null) || return 1
+    started=$(jq -r '.procStart // empty' "$registry" 2>/dev/null) || return 1
+    for ((step=0; step<64; step++)); do
+        [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 1 && -O "$proc_root/$pid" ]] || return 1
+        info=$(cat "$proc_root/$pid/stat" 2>/dev/null) || return 1
+        read -r -a fields <<<"${info##*) }" # Strip through the final comm parenthesis.
+        if ((step == 0)) && [[ -n "$started" && "$started" != "${fields[19]:-}" ]]; then
+            return 1
+        fi
+        mapped_id=$(sed -nE 's#.*[/]starling-(s-[A-Za-z0-9._-]+)\.service.*#\1#p' "$proc_root/$pid/cgroup" 2>/dev/null | head -n 1)
+        if valid_session_id "$mapped_id"; then
+            printf '%s\n' "$mapped_id"; return 0
+        fi
+        pid=${fields[1]:-0}
+    done
+    return 1
+}
+
+active_starling_for_claude_session() {
+    local wanted_uuid=${1:?Claude session UUID is required}
+    local exclude_id=${2:-}
+    local registry mapped_id found_uuid
+    shopt -s nullglob
+    for registry in "$HOME/.claude/sessions"/*.json; do
+        found_uuid=$(jq -r '.sessionId // empty' "$registry" 2>/dev/null || true)
+        [[ "${found_uuid,,}" == "${wanted_uuid,,}" ]] || continue
+        mapped_id=$(starling_id_for_registry "$registry") || continue
+        valid_session_id "$mapped_id" || continue
+        [[ "$mapped_id" != "$exclude_id" ]] || continue
+        if systemctl --user is-active --quiet "starling-${mapped_id}.service"; then
+            printf '%s\n' "$mapped_id"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Sets the caller's resume_requested and resume_uuid. A fork gets a new conversation,
+# so it has no duplicate to refuse.
+parse_resume_args() {
+    local index arg following
+    for ((index=1; index<=$#; index++)); do
+        arg=${!index}
+        following=$((index + 1))
+        following=${!following:-}
+        case "$arg" in
+            resume|--resume|-r)
+                resume_requested=1
+                if [[ "$following" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+                    resume_uuid=$following
+                fi
+                ;;
+            --resume=*)
+                resume_requested=1
+                if [[ "${arg#--resume=}" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+                    resume_uuid=${arg#--resume=}
+                fi
+                ;;
+        esac
+    done
+    for arg in "$@"; do
+        if [[ "$arg" == --fork-session ]]; then
+            resume_uuid=""
+        fi
+    done
+}
+
+refuse_resume_if_active() {
+    local wanted=$1 owner
+    [[ -n "$wanted" ]] || return 0
+    owner=$(active_starling_for_claude_session "$wanted" || true)
+    [[ -n "$owner" ]] || return 0
+    echo "Claude session $wanted is already active in $owner." >&2
+    echo "Use: starling attach $owner" >&2
+    exit 1
+}
+
+# Claude first registers a temporary id, then the conversation it resumed.
+wait_for_resumed_conversation() {
+    local id=$1 wanted=$2 shown
+    for _ in {1..80}; do
+        shown=$(claude_session_for_starling_id "$id" || true)
+        [[ "${shown,,}" != "${wanted,,}" ]] || return 0
+        sleep 0.25
+    done
+    echo "Session $id did not report $wanted within 20 s; a parallel resume could not be refused." >&2
+}
+
+claude_session_for_starling_id() {
+    local wanted_id=${1:?starling session id is required}
+    local registry mapped_id session_uuid
+    shopt -s nullglob
+    for registry in "$HOME/.claude/sessions"/*.json; do
+        mapped_id=$(starling_id_for_registry "$registry") || continue
+        [[ "$mapped_id" == "$wanted_id" ]] || continue
+        session_uuid=$(jq -r '.sessionId // empty' "$registry" 2>/dev/null || true)
+        [[ -n "$session_uuid" ]] || continue
+        printf '%s\n' "$session_uuid"
+        return 0
+    done
+    return 1
+}
+
+resolve_id() {
+    local needle=${1:?session id or title is required}
+    if valid_session_id "$needle" && [[ -f "$state_dir/$needle.json" ]]; then
+        printf '%s\n' "$needle"
+        return
+    fi
+
+    session_snapshot resolve "$needle"
+}
+
+human_mib() {
+    local bytes=${1:-0}
+    if [[ "$bytes" =~ ^[0-9]+$ ]]; then
+        printf '%dM' "$((bytes / 1024 / 1024))"
+    else
+        printf '%s' '-'
+    fi
+}
+
+# One invocation owns the complete read snapshot: no subprocesses per row.
+# `info` is also used by delivery markers, which must read fresh registry data.
+session_snapshot() {
+    send_python - "$HOME" "$state_dir" "$socket_dir" "$archive_dir" "$@" <<'PY_SNAPSHOT'
+import json
+import fcntl
+import os
+import re
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+home, state_root, socket_root, archive_root, mode, *args = sys.argv[1:]
+state_root, socket_root = Path(state_root), Path(socket_root)
+read_only = os.environ.get("STARLING_READ_ONLY") == "1"
+if not read_only:
+    metadata_lock = (state_root / ".lock").open("a")
+    fcntl.flock(metadata_lock, fcntl.LOCK_EX)
+claude_root = Path(home) / ".claude"
+valid_id = re.compile(r"s-[A-Za-z0-9._-]+\Z")
+fields = ("pid", "sessionId", "cwd", "status", "statusUpdatedAt", "startedAt",
+          "updatedAt", "version", "kind", "entrypoint", "name")
+
+def read_json(path):
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+def fail(message):
+    print(message, file=sys.stderr)
+    raise SystemExit(1)
+
+wanted = args[0] if mode in {"session", "info", "resolve"} else None
+metadata = {}
+paths = [state_root / (wanted + ".json")] if mode in {"session", "info"} else sorted(state_root.glob("*.json"))
+if mode in {"info", "session", "list", "resolve"}:
+    for path in paths:
+        sid = path.stem
+        if not valid_id.fullmatch(sid):
+            continue
+        data = read_json(path)
+        if data.get("id") != sid or not isinstance(data.get("title"), str):
+            if mode == "session":
+                fail("Invalid session metadata: " + str(path))
+            continue
+        metadata[sid] = data
+    if mode == "session" and wanted not in metadata:
+        fail("Session metadata not found: " + wanted)
+
+units = {}
+if metadata:
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "show", "--property=Id,ActiveState,MemoryCurrent",
+             *["starling-" + sid + ".service" for sid in metadata]],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False)
+        for block in result.stdout.split("\n\n"):
+            props = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+            unit = props.get("Id", "")
+            if unit.startswith("starling-") and unit.endswith(".service"):
+                units[unit[4:-8]] = props
+    except OSError:
+        pass
+
+active = {sid for sid, props in units.items() if props.get("ActiveState") == "active"}
+# Retain list's existing automatic archive policy, using the same snapshot.
+if mode == "list" and args[1] == "0" and not read_only:
+    stopped = []
+    for sid, data in metadata.items():
+        if (units.get(sid, {}).get("ActiveState") in {"inactive", "failed"}
+                and data.get("mode", "same-dir") == "same-dir"):
+            path = state_root / (sid + ".json")
+            try:
+                stopped.append((path.stat().st_mtime, str(path), sid))
+            except OSError:
+                pass
+    # Do not archive on an unavailable systemd snapshot: inactivity is unknown.
+    for _, _, sid in sorted(stopped, reverse=True)[32:] if units else []:
+        try:
+            (state_root / (sid + ".json")).rename(Path(archive_root) / (sid + ".json"))
+            (socket_root / (sid + ".sock")).unlink(missing_ok=True)
+            del metadata[sid]
+        except OSError:
+            pass
+
+live = {}
+live_stamps = {}
+pane_owners = None
+
+def process_stat(pid, proc_root=Path('/proc')):
+    path = proc_root / str(pid)
+    if path.stat().st_uid != os.getuid():
+        raise ValueError('Foreign process')
+    # comm may contain spaces or parentheses; fields after it start at state.
+    fields = (path / 'stat').read_text().rsplit(')', 1)[1].split()
+    return int(fields[1]), fields[19]
+
+def owner_from_panes(pid, owners, proc_root=Path('/proc')):
+    seen = set()
+    for _ in range(64):
+        if pid <= 1 or pid in seen:
+            return None
+        seen.add(pid)
+        try:
+            parent, _ = process_stat(pid, proc_root)
+        except (OSError, ValueError, IndexError):
+            return None
+        if pid in owners:
+            return owners[pid]
+        pid = parent
+    return None
+
+def live_pane_owners():
+    owners = {}
+    for sid in active:
+        sock = socket_root / (sid + '.sock')
+        try:
+            info = sock.lstat()
+            if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+                continue
+            result = subprocess.run(
+                ['tmux', '-S', str(sock), 'list-panes', '-a', '-F', '#{pane_pid}'],
+                capture_output=True, text=True, timeout=2, check=False)
+            if result.returncode == 0:
+                for line in result.stdout.splitlines():
+                    if line.isascii() and line.isdigit():
+                        owners[int(line)] = sid
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return owners
+
+# Registry data is live only while the unit may still own processes; an
+# unknown systemd state keeps the previous behaviour of trusting the cgroup.
+running = {sid for sid in metadata
+           if units.get(sid, {}).get("ActiveState") not in {"inactive", "failed"}}
+if running or mode == "info":
+    for registry in sorted((claude_root / "sessions").glob("*.json")):
+        data = read_json(registry)
+        pid = str(data.get("pid", ""))
+        if not pid.isascii() or not pid.isdigit():
+            continue
+        try:
+            cgroup = (Path('/proc') / pid / 'cgroup').read_text()
+            _, started = process_stat(int(pid))
+            if data.get('procStart') is not None and str(data['procStart']) != started:
+                continue
+        except (OSError, ValueError, IndexError):
+            continue
+        match = re.search(r"/starling-(s-[A-Za-z0-9._-]+)\.service(?:/|\n|$)", cgroup)
+        if match:
+            sid = match[1]
+        else:
+            # Recent tmux places panes in tmux-spawn scopes. Match through the
+            # owned live socket and process ancestry, never cwd or environment.
+            if pane_owners is None:
+                pane_owners = live_pane_owners()
+            sid = owner_from_panes(int(pid), pane_owners)
+        if sid not in running:
+            continue
+        if sid != wanted if mode == "info" else sid not in running:
+            continue
+        # One unit can hold two Claude processes: Claude Code may fork the
+        # conversation into a background session while the original process
+        # lives on. The freshest registry entry owns the conversation.
+        stamp = data.get("updatedAt")
+        stamp = stamp if isinstance(stamp, (int, float)) else 0
+        if sid in live and live_stamps[sid] >= stamp:
+            continue
+        live_stamps[sid] = stamp
+        live[sid] = {key: data[key] for key in fields if data.get(key) is not None}
+        live[sid]["transcript"] = ""
+
+# Scan each project directory at most once, never descend into copied trees.
+transcripts = {}
+needed = {str(data.get("sessionId")) + ".jsonl" for data in live.values() if data.get("sessionId")}
+if needed:
+    try:
+        with os.scandir(claude_root / "projects") as projects:
+            for project in projects:
+                if not project.is_dir(follow_symlinks=False):
+                    continue
+                try:
+                    with os.scandir(project.path) as entries:
+                        for entry in entries:
+                            if entry.name in needed and entry.is_file(follow_symlinks=False):
+                                transcripts.setdefault(entry.name, entry.path)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+for data in live.values():
+    data["transcript"] = transcripts.get(str(data.get("sessionId")) + ".jsonl", "")
+
+if mode == "info":
+    print(json.dumps(live.get(wanted, {}), ensure_ascii=False))
+    raise SystemExit
+
+rows = []
+for sid, data in metadata.items():
+    props = units.get(sid, {})
+    state = props.get("ActiveState") or "stopped"
+    if state == "unknown":
+        state = "stopped"
+    saved = data.get("claude")
+    claude = live.get(sid, {}) if sid in running else (saved if isinstance(saved, dict) else {})
+    title = next((value for value in (data.get("displayTitle"), claude.get("name"))
+                  if isinstance(value, str) and value), data["title"])
+    memory = props.get("MemoryCurrent", "")
+    memory = int(memory) if memory.isascii() and memory.isdigit() else 0
+    rows.append(dict(data, starlingTitle=data["title"], title=title, serviceState=state,
+                     active=sid in active, unit="starling-" + sid + ".service", memoryBytes=memory,
+                     socket=str(socket_root / (sid + ".sock")), claude=claude))
+
+if mode == "resolve":
+    matches = [row["id"] for row in rows if wanted in row["starlingTitle"] or wanted in row["title"]]
+    if len(matches) != 1:
+        fail(("Session not found: " if not matches else "Ambiguous session name: ") + wanted +
+             "".join("\n  " + sid for sid in matches))
+    print(matches[0])
+elif mode == "session":
+    print(json.dumps(rows[0], ensure_ascii=False))
+elif mode == "list":
+    json_output, active_only = args
+    if active_only == "1":
+        rows = [row for row in rows if row["active"]]
+    if json_output == "1":
+        print(json.dumps(rows, ensure_ascii=False))
+    else:
+        print(f'{"ID":24} {"STATE":10} {"RAM":7} {"PROJECT":24} TITLE')
+        for row in rows:
+            if not isinstance(row.get("project"), str):
+                continue
+            memory = units.get(row["id"], {}).get("MemoryCurrent", "")
+            memory = str(int(memory) // 1024 // 1024) + "M" if memory.isascii() and memory.isdigit() else "-"
+            print(f'{row["id"]:24} {row["serviceState"]:10} {memory:7} {row.get("project", ""):24} {row["title"]}')
+PY_SNAPSHOT
+}
+
+claude_info_for_id() {
+    session_snapshot info "${1:?session id is required}"
+}
+
+session_title_for_id() {
+    local id=${1:?session id is required}
+    local meta="$state_dir/$id.json"
+    local title display_title claude_name
+    title=$(jq -er '.title | strings' "$meta" 2>/dev/null) || return 1
+    display_title=$(jq -r '(.displayTitle // empty) | strings' "$meta" 2>/dev/null || true)
+    claude_name=$(claude_info_for_id "$id" | jq -r '(.name // empty) | strings' 2>/dev/null || true)
+    if [[ -n "$display_title" ]]; then
+        printf '%s\n' "$display_title"
+    elif [[ -n "$claude_name" ]]; then
+        printf '%s\n' "$claude_name"
+    else
+        printf '%s\n' "$title"
+    fi
+}
+
+session_json() {
+    local id=${1:?session id is required}
+    valid_session_id "$id" || { echo "Invalid session id: $id" >&2; return 2; }
+    session_snapshot session "$id"
+}
+
+cmd_list() {
+    local json=0 active_only=0
+    while (( $# )); do
+        case "$1" in
+            --json) json=1 ;;
+            --active) active_only=1 ;;
+            *) echo "Usage: starling list [--json] [--active]" >&2; exit 2 ;;
+        esac
+        shift
+    done
+    session_snapshot list "$json" "$active_only"
+}
+
+prune_stale_metadata() {
+    (
+    flock -x 9
+    local keep=${1:-32} seen=0 archived=0 record meta id mode
+    while IFS= read -r record; do
+        meta=${record#* }
+        id=$(basename "$meta" .json)
+        valid_session_id "$id" || continue
+        systemctl --user is-active --quiet "starling-${id}.service" && continue
+        mode=$(jq -r '.mode // "same-dir"' "$meta" 2>/dev/null || true)
+        [[ "$mode" == same-dir ]] || continue
+        ((seen+=1))
+        if (( seen > keep )); then
+            mv "$meta" "$archive_dir/$id.json"
+            rm -f "$(socket_path "$id")"
+            ((archived+=1))
+        fi
+    done < <(
+        shopt -s nullglob
+        for meta in "$state_dir"/*.json; do
+            printf '%s %s\n' "$(stat -c %Y "$meta" 2>/dev/null || stat -f %m "$meta")" "$meta"
+        done | sort -rn
+    )
+    printf '%d\n' "$archived"
+    ) 9>"$state_dir/.lock"
+}
+
+cmd_prune() {
+    local archived
+    cmd_send_recover >/dev/null
+    archived=$(prune_stale_metadata 32)
+    echo "Archived stopped session metadata: $archived (kept newest 32)"
+}
+
+cmd_inspect() {
+    local json=0 metadata_only=0
+    while (( $# )); do
+        case "$1" in
+            --json) json=1 ;;
+            --metadata) metadata_only=1 ;;
+            *) break ;;
+        esac
+        shift
+    done
+    (( $# )) || { echo "Usage: starling inspect [--json] [--metadata] <id|title>" >&2; exit 2; }
+    local id data tui
+    id=$(resolve_id "$*")
+    data=$(session_json "$id")
+    # Metadata mode intentionally omits tui: status/transcript callers need no
+    # terminal capture, and registry status cannot prove a ready composer.
+    if (( ! metadata_only )); then
+        tui=$(classify_tui_json "$id" "$data")
+        data=$(jq -c --argjson tui "$tui" '. + {tui:$tui}' <<<"$data")
+    fi
+    if (( json )); then
+        printf '%s\n' "$data"
+    else
+        jq . <<<"$data"
+    fi
+}
+
+cmd_classify_tui() {
+    (( $# )) || { echo "Usage: starling classify-tui <id|title>" >&2; exit 2; }
+    local id
+    id=$(resolve_id "$*")
+    classify_tui_json "$id"
+}
+
+require_live_tmux() {
+    local id=${1:?session id is required}
+    systemctl --user is-active --quiet "starling-${id}.service" || {
+        echo "Session is not active: $id" >&2
+        return 1
+    }
+    tmux -S "$(socket_path "$id")" has-session -t main >/dev/null 2>&1 || {
+        echo "Session tmux is unavailable: $id" >&2
+        return 1
+    }
+}
+
+# A supervised send reuses one interpreter for its small, sequential Python
+# helpers. Framing uses NUL (source, arguments and composer text are text);
+# the pipes are private to this invocation, never a global service/socket.
+# The helper owns no writer lock and the supervisor/reaper bound its lifetime.
+send_python() {
+    if [[ -z "${STARLING_RUNTIME_REQUEST_FD:-}" ]]; then
+        command python3 "$@"
+        return $?
+    fi
+    local stream="" rc output errors
+    IFS= read -r -d '' stream || true
+    printf '%s\0' "$#" "$@" "${STARLING_READ_ONLY:-}" "${STARLING_STATE_DIR:-}" \
+        "${STARLING_DEADLINE_MONOTONIC:-}" "${STARLING_PROMPT_DEADLINE:-}" "$stream" >&"$STARLING_RUNTIME_REQUEST_FD" || return 65
+    IFS= read -r -d '' rc <&"$STARLING_RUNTIME_RESPONSE_FD" || return 65
+    IFS= read -r -d '' output <&"$STARLING_RUNTIME_RESPONSE_FD" || return 65
+    IFS= read -r -d '' errors <&"$STARLING_RUNTIME_RESPONSE_FD" || return 65
+    [[ -z "$output" ]] || printf '%s' "$output"
+    [[ -z "$errors" ]] || printf '%s' "$errors" >&2
+    [[ "$rc" =~ ^[0-9]+$ ]] || return 65
+    return "$rc"
+}
+
+persist_delivery_receipt() {
+    local receipt=${1:?receipt path is required} content=${2:?receipt content is required}
+    # Keep both durability barriers in one process. Spawning mktemp/chmod/mv
+    # and two Python interpreters per transition dominated short deliveries.
+    # Pin the directory so checks, replacement and fsync share one identity.
+    send_python - "$receipt" "$content" "${3:-}" "${STARLING_DELIVERY_ACCEPT_SECONDS:-12}" <<'PYRECEIPT' || return 65
+import os
+import stat
+import sys
+import json
+import time
+
+receipt, content, action, seconds = sys.argv[1:]
+window = None
+directory, name = os.path.split(receipt)
+descriptor = None
+temporary = None
+try:
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    info = os.fstat(descriptor)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        raise RuntimeError("Unsafe delivery receipt directory")
+    try:
+        existing = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(existing.st_mode):
+            raise RuntimeError("Unsafe delivery receipt object")
+    for _ in range(10):
+        candidate = ".receipt." + os.urandom(12).hex()
+        try:
+            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                         0o600, dir_fd=descriptor)
+            temporary = candidate
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise RuntimeError("Cannot allocate temporary delivery receipt")
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        os.fchmod(output.fileno(), 0o600)
+        if action == "enter-window":
+            # Called only after successful paste and its render delay. Starting
+            # both lower bounds here is conservative: no Enter has been sent.
+            wall, mono = time.time(), time.monotonic_ns()
+            duration = max(.01, min(12., float(seconds)))
+            parent = float(os.environ.get("STARLING_DEADLINE_MONOTONIC", "inf"))
+            duration = min(duration, max(0., parent - 6. - mono / 1e9))
+            window = dict(paste_wall=wall, paste_mono=mono,
+                          enter_wall=wall, enter_mono=mono,
+                          until_wall=wall+duration, until_mono=mono+int(duration*1e9))
+            document = json.loads(content)
+            document["prompt_window"] = window
+            content = json.dumps(document, separators=(",", ":"))
+        output.write(content + "\n")
+        output.flush()
+        # `pasting` must reach stable storage before tmux sees the payload.
+        os.fsync(output.fileno())
+    os.replace(temporary, name, src_dir_fd=descriptor, dst_dir_fd=descriptor)
+    temporary = None
+    os.fsync(descriptor)
+    if window is not None:
+        print(window["until_mono"], json.dumps(window, separators=(",", ":")))
+except (OSError, RuntimeError, ValueError) as error:
+    print(f"Cannot persist delivery receipt: {error}", file=sys.stderr)
+    raise SystemExit(65)
+finally:
+    if temporary is not None:
+        try:
+            os.unlink(temporary, dir_fd=descriptor)
+        except FileNotFoundError:
+            pass
+    if descriptor is not None:
+        os.close(descriptor)
+PYRECEIPT
+}
+
+# Every detached command has its own lifetime, established before it starts.
+# The timer lives in the detached process group: killing its caller cannot
+# orphan a hook, tmux child or writer lock beyond this bound.
+bounded_command() {
+    python3 -c '
+import os, resource, signal, subprocess, sys, time
+limit, *command = sys.argv[1:]
+limit = min(float(limit), float(os.environ.get("STARLING_DEADLINE_MONOTONIC", "inf"))-time.monotonic())
+if os.environ.get("STARLING_BOUNDED_HOOK") == "1":
+    limit = min(limit, float(os.environ.get("STARLING_PROMPT_DEADLINE", "inf"))/1e9-time.monotonic(),
+                float(os.environ.get("STARLING_DEADLINE_MONOTONIC", "inf"))-6.-time.monotonic())
+if limit <= 0:
+    sys.exit(65)
+inline = os.environ.get("STARLING_BOUNDED_INLINE") == "1"
+pid = 0 if inline else os.fork()
+if pid:
+    _, status = os.waitpid(pid, 0)
+    code = os.waitstatus_to_exitcode(status)
+    sys.exit(code if code >= 0 else 65)
+if not inline:
+    os.setsid()
+# In particular close the caller writer lock. Recovery reacquires its own.
+maximum = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+os.closerange(3, maximum if maximum != resource.RLIM_INFINITY else 65536)
+signal.signal(signal.SIGALRM, lambda *_: os.killpg(os.getpgrp(), signal.SIGKILL))
+signal.setitimer(signal.ITIMER_REAL, limit)
+# Bounded children own independent lifetimes, never the sender RPC channel.
+os.environ.pop("STARLING_RUNTIME_REQUEST_FD", None)
+os.environ.pop("STARLING_RUNTIME_RESPONSE_FD", None)
+try:
+    code = subprocess.call(command)
+except OSError:
+    code = 65
+sys.exit(code if code >= 0 else 65)
+' "$@"
+}
+
+# The journal may be unavailable during an update. Bound even a stuck hook
+# process independently of its own protocol; never expose subprocess arguments.
+prompt_hook_query() {
+    STARLING_BOUNDED_HOOK=1 bounded_command 2 "$@" || {
+        echo 'starling: prompt journal query failed' >&2
+        return 65
+    }
+}
+
+# Narrow test seam for the crash boundary. Production performs no operation;
+# this is not a CLI verb and cannot express a key or arbitrary tmux input.
+delivery_before_paste() {
+    :
+}
+
+# The bridge gives send a 40-second deadline. Do not queue indefinitely
+# behind another sender; a retry before paste remains safe.
+acquire_delivery_lock() {
+    python3 -c '
+import fcntl,os,sys,time
+deadline=min(time.monotonic()+1., float(os.environ.get("STARLING_DEADLINE_MONOTONIC", "inf"))-6.)
+while True:
+    try:
+        fcntl.flock(8,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.monotonic() >= deadline:
+            sys.exit(3)
+        time.sleep(.02)
+'
+}
+
+send_draft_matches() {
+    local draft pane="" target=${4:-main}
+    if draft=$(current_input_text "$1" "$target" 2>/dev/null) && [[ "$draft" != *'[Pasted text'* ]]; then
+        # A chip can be above the cursor-bounded empty prompt. Check the
+        # complete frame before treating an empty line as a definitive miss.
+        if [[ -z "$draft" && "${3:-0}" == 1 ]]; then
+            pane=$(tmux -S "$(socket_path "$1")" capture-pane -p -J -t "$target") || return 1
+            [[ "$pane" == *'[Pasted text'* ]] || return 1
+        else
+        printf '%s' "$draft" | python3 -c '
+import pathlib, sys
+expected = pathlib.Path(sys.argv[1]).read_bytes().decode().replace("\r", "\n").rstrip("\n ")
+actual = sys.stdin.read().rstrip("\r\n ")
+sys.exit(not (actual and actual == expected))
+' "$2"
+        return $?
+        fi
+    fi
+    # The ordinary parser deliberately refuses multiline input and chips.
+    # Inspect only the framed composer, never matching old output/history.
+    if [[ -z "$pane" ]]; then
+        pane=$(tmux -S "$(socket_path "$1")" capture-pane -p -J -t "$target") || return 1
+    fi
+    pane_is_workspace_trust "$pane" && return 1
+    pane_looks_like_other_modal "$pane" && return 1
+    printf '%s' "$pane" | python3 -c '
+import pathlib, re, sys
+expected = pathlib.Path(sys.argv[1]).read_bytes().decode().replace("\r", "\n").rstrip("\n ")
+frames = re.findall(r"^─[─ ]*\n(.*?)\n─[─ ]*(?:\n|$)", sys.stdin.read(), re.M | re.S)
+if not frames:
+    sys.exit(1)
+composer = frames[-1]
+# Caller can grant chip ownership only after its own paste under the lock;
+# pre-paste inspection has already refused every existing chip.
+if sys.argv[2] == "1":
+    # Ownership permits exactly one chip and an otherwise empty composer.
+    # A foreign edit beside the chip must survive recovery.
+    chips = re.findall(r"\[Pasted text #\d+[^]\n]*\]", composer)
+    rest = re.sub(r"\[Pasted text #\d+[^]\n]*\]", "", composer)
+    if len(chips) == 1 and rest.strip().removeprefix("❯").strip() == "":
+        sys.exit(0)
+lines = composer.splitlines()
+if not lines or not lines[0].startswith("❯"):
+    sys.exit(1)
+first = re.sub(r"^❯[ \u00a0]?", "", lines[0])
+if any(line and not line.startswith("  ") for line in lines[1:]):
+    sys.exit(1)
+actual = "\n".join([first] + [line[2:] for line in lines[1:]]).rstrip("\r\n ")
+sys.exit(not (actual and actual == expected))
+' "$2" "${3:-0}"
+}
+
+clear_send_draft() {
+    local id=$1 payload=$2 lines target=${3:-main}
+    lines=$(python3 -c 'import pathlib,sys; data=pathlib.Path(sys.argv[1]).read_bytes(); print(data.count(b"\n") + data.count(b"\r") + 1)' "$payload") || return 1
+    # A paste leaves the cursor at the end. Ctrl-U erases one line; Backspace
+    # joins the preceding one. Empty-input Backspace never interrupts Claude.
+    # tmux repeats the complete sequence; argv stays bounded for 128 KiB input.
+    # Recovery has finished writing. Leave input enabled in this same queue,
+    # so a deadline immediately after clearance cannot freeze an empty pane.
+    tmux -S "$(socket_path "$id")" select-pane -e -t "$target" \; \
+        send-keys -t "$target" -N "$lines" C-e C-u BSpace
+}
+
+send_budget_available() {
+    send_python -c 'import os,sys,time; sys.exit(float(os.environ.get("STARLING_DEADLINE_MONOTONIC", "inf"))-time.monotonic() <= 7.)'
+}
+
+delivery_window_open() {
+    send_python -c 'import sys,time; sys.exit(time.monotonic_ns() >= int(sys.argv[1]))' "$1"
+}
+
+
+# 0 = live endpoint, 3 = proved gone, 1 = unknown. Do not discard ownership
+# on systemd bus failures, permissions errors or a merely slow tmux server.
+send_endpoint_state() {
+    local id=$1 status=0 socket
+    socket=$(socket_path "$id")
+    [[ -S "$socket" ]] || return 3
+    systemctl --user is-active --quiet "starling-${id}.service" || status=$?
+    case "$status" in 3|4) return 3;; 0) ;; *) return 1;; esac
+    python3 - "$socket" <<'PYENDPOINT'
+import errno, socket, sys
+endpoint = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+endpoint.settimeout(.25)
+try:
+    endpoint.connect(sys.argv[1])
+except OSError as error:
+    sys.exit(3 if error.errno in {errno.ENOENT, errno.ECONNREFUSED} else 1)
+finally:
+    endpoint.close()
+PYENDPOINT
+}
+
+# Ordinary sends keep only cleanup ownership here. Delivery truth remains the
+# existing prepared/pasting/accepted receipt; recovery never promotes it.
+recover_send_operation() {
+    local id=${1:?} expected=${2:-} marker payload operation pasting chip fields delivery clear_failed=0 input_off target observed_pane
+    marker="$state_dir/.send-recovery-${id}.json"
+    [[ -e "$marker" || -L "$marker" ]] || return 0
+    fields=$(python3 - "$marker" "$state_dir" "$id" <<'PYOWN'
+import json, os, pathlib, re, stat, sys
+path, directory, session = sys.argv[1:]
+try:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd) as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise ValueError("unsafe recovery receipt")
+        data = json.load(stream)
+    payload = pathlib.Path(data["payload"])
+    if (data["session_id"] != session or payload.parent != pathlib.Path(directory)
+            or not payload.name.startswith(".send.") or payload.is_symlink()
+            or (payload.exists() and (payload.stat().st_uid != os.geteuid()
+                                      or not payload.is_file()))):
+        raise ValueError("unsafe recovery payload")
+    for value in (str(payload), data["operation"]):
+        if any(char in value for char in "\r\n\t"):
+            raise ValueError("unsafe recovery identity")
+    target = data.get("pane_id", "")
+    if not isinstance(target, str) or not re.fullmatch(r"%[0-9]+", target):
+        raise ValueError("recovery receipt has no pinned pane; refusing to target the active pane")
+    print(target, str(payload), data["operation"], int(data.get("pasting") is True),
+          int(data.get("chip_owned") is True), data.get("delivery_id") or "-", sep="\t")
+except (OSError, ValueError, KeyError, TypeError) as error:
+    print("Cannot read send recovery ownership: " + str(error), file=sys.stderr)
+    raise SystemExit(1)
+PYOWN
+    ) || return 1
+    IFS=$'\t' read -r target payload operation pasting chip delivery <<<"$fields"
+    [[ -z "$expected" || "$operation" == "$expected" ]] || return 0
+    # A stopped unit or an absent socket has no pane left to restore. A hung
+    # query is bounded by the recovery runner and is never treated as death.
+    local live_status=0
+    send_endpoint_state "$id" || live_status=$?
+    if (( live_status == 3 )); then
+        rm -f "$marker" "$payload"
+        return 0
+    fi
+    (( live_status == 0 )) || return 1
+    if [[ "$delivery" =~ ^[0-9a-f]{64}$ ]] &&
+        jq -e --arg session "$id" --arg delivery "$delivery" \
+            '.session_id==$session and .delivery_id==$delivery and .phase=="accepted" and .accepted==true' \
+            "$state_dir/deliveries/$id/$delivery.json" >/dev/null 2>&1; then
+        pasting=0
+        chip=0
+    fi
+    # An absent/moved focus must never redirect cleanup into a sibling pane.
+    # Keep ownership on an unavailable pane for a later explicit recovery.
+    fields=$(tmux -S "$(socket_path "$id")" display-message -p -t "$target" '#{pane_id} #{pane_input_off}') || return 1
+    read -r observed_pane input_off <<<"$fields"
+    [[ "$observed_pane" == "$target" && "$input_off" =~ ^[01]$ ]] || return 1
+    if [[ ! -f "$payload" ]]; then
+        # A prior recovery may have completed clearing but died during record
+        # cleanup. Enabled readable input needs no key; preserve foreign text.
+        [[ "$input_off" == 0 ]] && current_input_text "$id" "$target" >/dev/null || return 1
+    elif [[ "$pasting" == 1 ]] && send_draft_matches "$id" "$payload" "$chip" "$target"; then
+        if clear_send_draft "$id" "$payload" "$target" >/dev/null 2>&1; then
+            input_off=0
+        else
+            clear_failed=1
+            input_off=1
+        fi
+    fi
+    if [[ "$input_off" != 0 ]]; then
+        tmux -S "$(socket_path "$id")" select-pane -e -t "$target" >/dev/null 2>&1 || return 1
+    fi
+    (( ! clear_failed )) || return 1
+    rm -f "$marker" "$payload"
+    printf 'Send input recovered: %s; delivery acceptance unchanged\n' "$id" >&2
+}
+
+cmd_send_recover() {
+    local id marker
+    local -a ids=()
+    if (( $# )); then
+        (( $# == 1 )) && valid_session_id "$1" || { echo 'Usage: starling send-recover [session-id]' >&2; return 2; }
+        ids=("$1")
+    else
+        for marker in "$state_dir"/.send-recovery-s-*.json; do
+            [[ -e "$marker" || -L "$marker" ]] || continue
+            id=${marker##*/.send-recovery-}; id=${id%.json}
+            valid_session_id "$id" && ids+=("$id")
+        done
+    fi
+    (( ${#ids[@]} )) || return 0
+    for id in "${ids[@]}"; do
+        if ! STARLING_SOURCE_ONLY=1 STARLING_BOUNDED_INLINE=${STARLING_RECOVERY_MANAGED:-0} bounded_command 4 bash -c '
+            source "$1"
+            exec 8>"$state_dir/.send-${2}.lock"
+            flock -xn 8 || exit 1
+            recover_send_operation "$2"
+        ' starling-recover "$starling_source" "$id"; then
+            printf 'DEFERRED %s\n' "$id"
+        fi
+    done
+}
+
+start_input_watchdog() {
+    # Popen closes inherited descriptors, including the writer lock; a new
+    # session survives killpg(sender). No writable executable or setsid(1)
+    # dependency is needed inside the bridge unit's read-only home sandbox.
+    send_python - "$starling_source" "$1" "$2" "${3:-send}" <<'PYGUARD'
+import os, subprocess, sys
+source, session, operation, kind = sys.argv[1:]
+env = dict(os.environ, STARLING_SOURCE_ONLY="1")
+guard = r"""
+import fcntl, os, signal, subprocess, sys, time
+source, session, operation, kind, state = sys.argv[1:]
+signal.signal(signal.SIGALRM, lambda *_: os.killpg(os.getpgrp(), signal.SIGKILL))
+# Send supervision is at most 40s; even a live but abandoned lock cannot
+# accumulate unbounded detached guards. Cleanup gets a fresh four seconds.
+signal.setitimer(signal.ITIMER_REAL, 45.)
+with open(os.path.join(state, "sessions", ".send-"+session+".lock"), "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    signal.setitimer(signal.ITIMER_REAL, 4.)
+    script = "source \"$1\"; "
+    script += ("recover_send_operation \"$2\" \"$3\"" if kind == "send"
+               else "recover_control_operation \"$2\" \"$3\"")
+    process = subprocess.Popen(["bash", "-c", script, "starling-watchdog", source, session, operation],
+                               pass_fds=(lock.fileno(),))
+    try:
+        process.wait(timeout=4.)
+    except subprocess.TimeoutExpired:
+        os.killpg(os.getpgrp(), signal.SIGKILL)
+    # Timeout preserves payload/receipt for explicit recovery. Close releases
+    # this lock even when tmux itself is unresponsive.
+"""
+state = env.get("STARLING_STATE_DIR", os.path.join(env["HOME"], ".local/state/starling"))
+process = subprocess.Popen([sys.executable, "-c", guard, source, session, operation, kind, state],
+                           env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+print(process.pid)
+PYGUARD
+}
+
+supervise_send() {
+    # This outer process owns the inherited bridge deadline. Every worker
+    # subprocess (including stuck tmux/fsync/registry reads) is bounded, while
+    # the independent cleanup guard remains alive if the bridge kills us.
+    python3 -c '
+import contextlib, fcntl, gc, io, json, math, os, pathlib, re, select, signal, stat, subprocess, sys, time
+source, state, *args = sys.argv[1:]
+try:
+    deadline = float(os.environ.get("STARLING_DEADLINE_MONOTONIC", time.monotonic()+40.))
+    if not math.isfinite(deadline):
+        raise ValueError("nonfinite deadline")
+except ValueError:
+    print("STARLING_NOT_SENT: invalid send deadline; prompt was not sent", file=sys.stderr)
+    sys.exit(75)
+env = dict(os.environ, STARLING_SEND_WORKER="1", STARLING_DEADLINE_MONOTONIC=str(deadline))
+if deadline - time.monotonic() <= 6.:
+    print("STARLING_NOT_SENT: send deadline exhausted; prompt was not sent", file=sys.stderr)
+    sys.exit(75)
+# One interpreter serves the small pure Python steps of this invocation.
+# Fork shares imports without another interpreter startup. The helper has its
+# own process group, no writer fd, and the reaper registers it before send runs.
+request_read, request_write = os.pipe()
+response_read, response_write = os.pipe()
+ready_read, ready_write = os.pipe()
+original_request, original_response = request_write, response_read
+request_write = fcntl.fcntl(original_request, fcntl.F_DUPFD, 20)
+response_read = fcntl.fcntl(original_response, fcntl.F_DUPFD, 20)
+os.close(original_request)
+os.close(original_response)
+env["STARLING_RUNTIME_REQUEST_FD"] = str(request_write)
+env["STARLING_RUNTIME_RESPONSE_FD"] = str(response_read)
+runtime = os.fork()
+if runtime == 0:
+    os.setsid()
+    keep = {request_read, response_write, ready_write}
+    # Close every inherited channel except this RPC. In particular the helper
+    # never owns stdin/stdout of the CLI or any writer/acceptance descriptor.
+    maximum = min(65536, os.sysconf("SC_OPEN_MAX"))
+    lower = 0
+    for fd in sorted(keep):
+        os.closerange(lower, fd)
+        lower = fd+1
+    os.closerange(lower, maximum)
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2): os.dup2(null, fd)
+    if null > 2: os.close(null)
+    signal.signal(signal.SIGALRM, lambda *_: os.killpg(os.getpgrp(), signal.SIGKILL))
+    signal.setitimer(signal.ITIMER_REAL, max(.01, deadline-time.monotonic()))
+    os.write(ready_write, b"R")
+    os.close(ready_write)
+    request = os.fdopen(request_read, "rb")
+    response = os.fdopen(response_write, "wb", buffering=0)
+    def field():
+        data = bytearray()
+        while True:
+            char = request.read(1)
+            if not char:
+                raise EOFError
+            if char == b"\0":
+                return data.decode("utf-8")
+            data.extend(char)
+    keys = ("STARLING_READ_ONLY", "STARLING_STATE_DIR", "STARLING_DEADLINE_MONOTONIC", "STARLING_PROMPT_DEADLINE")
+    try:
+        while True:
+            count = int(field())
+            if not 1 <= count <= 128:
+                raise ValueError("invalid helper argument count")
+            argv = [field() for _ in range(count)]
+            overrides = [field() for _ in keys]
+            incoming = field()
+            old_env = dict(os.environ)
+            for key, value in zip(keys, overrides):
+                if value: os.environ[key] = value
+                else: os.environ.pop(key, None)
+            if argv[0] == "-":
+                program, argv, incoming = incoming, argv, ""
+            elif argv[0] == "-c" and len(argv) > 1:
+                program, argv = argv[1], ["-c", *argv[2:]]
+            else:
+                raise ValueError("unsupported helper invocation")
+            out, err = io.StringIO(), io.StringIO()
+            previous_argv, previous_stdin = sys.argv, sys.stdin
+            sys.argv = argv
+            sys.stdin = io.TextIOWrapper(io.BytesIO(incoming.encode("utf-8")), encoding="utf-8")
+            namespace = {"__name__": "__main__"}
+            code = 0
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    exec(compile(program, "starling-send-helper", "exec"), namespace)
+                except SystemExit as error:
+                    code = int(error.code) if isinstance(error.code, int) else 0 if error.code is None else 1
+                    if isinstance(error.code, str): print(error.code, file=sys.stderr)
+                except Exception as error:
+                    print("starling helper failed: " + str(error), file=sys.stderr)
+                    code = 65
+                finally:
+                    namespace.clear()
+                    gc.collect()
+                    sys.stdin.close()
+                    sys.argv, sys.stdin = previous_argv, previous_stdin
+                    os.environ.clear()
+                    os.environ.update(old_env)
+            for value in (str(code), out.getvalue(), err.getvalue()):
+                response.write(value.encode("utf-8") + b"\0")
+    except (EOFError, OSError, ValueError):
+        pass
+    os._exit(0)
+os.close(request_read)
+os.close(response_write)
+os.close(ready_write)
+ready = select.select([ready_read], [], [], max(.01, deadline-6.-time.monotonic()))[0]
+if not ready or os.read(ready_read, 1) != b"R":
+    try: os.kill(runtime, signal.SIGKILL)
+    except ProcessLookupError: pass
+    os.waitpid(runtime, 0)
+    print("STARLING_NOT_SENT: send helper unavailable; prompt was not sent", file=sys.stderr)
+    sys.exit(75)
+os.close(ready_read)
+runtime_reaped = False
+def stop_runtime():
+    global runtime_reaped
+    if runtime_reaped:
+        return
+    try:
+        os.killpg(runtime, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # Darwin sandbox can deny killpg on a group whose leader has already
+        # exited at RPC EOF. Accept only positive waitpid proof; a live helper
+        # (and its synchronous subprocess) must still be killed as a group.
+        ended, status = os.waitpid(runtime, os.WNOHANG)
+        if ended != runtime or not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+            raise
+        runtime_reaped = True
+        return
+    os.waitpid(runtime, 0)
+    runtime_reaped = True
+# A pipe-bound reaper ties the isolated worker to this supervisor lifetime.
+# Gate startup until the reaper is ready: parent death before setup cannot
+# leave an unmonitored sender. EOF kills the writer group, never the guard.
+gate_read, gate_write = os.pipe()
+life_read, life_write = os.pipe()
+result_read, result_write = os.pipe()
+# Shell writers reserve fd8 for flock; never alias the acceptance channel.
+result_fd = fcntl.fcntl(result_write, fcntl.F_DUPFD, 10)
+os.close(result_write)
+result_write = result_fd
+os.set_blocking(result_read, False)
+env["STARLING_SEND_RESULT_FD"] = str(result_write)
+worker_script = "IFS= read -r -u \"$1\" gate || exit 3; eval \"exec $1<&-\"; shift; exec bash \"$@\""
+process = subprocess.Popen(["bash", "-c", worker_script, "starling-send-worker", str(gate_read), source, "send", *args],
+                           env=env, start_new_session=True, pass_fds=(gate_read, result_write, request_write, response_read))
+os.close(result_write)
+os.close(gate_read)
+os.close(request_write)
+os.close(response_read)
+reaper_code = """
+import os,signal,sys
+fd,*pids=map(int,sys.argv[1:]); groups=set(pids)
+with os.fdopen(fd) as stream:
+ for line in stream:
+  if line.strip() == "done": sys.exit(0)
+  groups.add(int(line))
+for group in groups:
+ try: os.killpg(group,signal.SIGKILL)
+ except ProcessLookupError: pass
+"""
+reaper = os.fork()
+if reaper == 0:
+    os.setsid()
+    maximum = min(65536, os.sysconf("SC_OPEN_MAX"))
+    os.closerange(0, life_read)
+    os.closerange(life_read+1, maximum)
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2): os.dup2(null, fd)
+    if null > 2: os.close(null)
+    sys.argv = ["starling-reaper", str(life_read), str(process.pid), str(runtime)]
+    exec(reaper_code)
+    os._exit(0)
+os.close(life_read)
+os.write(gate_write, b"go\n")
+os.close(gate_write)
+try:
+    code = process.wait(timeout=max(.01, deadline-5.-time.monotonic()))
+except subprocess.TimeoutExpired:
+    os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
+    # A stuck RPC (including fsync) must not outlive the bounded sender.
+    stop_runtime()
+    # This pipe belongs only to this invocation. A direct CLI acceptance
+    # remains accepted if housekeeping hangs after its ownership was revoked.
+    try:
+        confirmed = os.read(result_read, 1) == b"A"
+    except BlockingIOError:
+        confirmed = False
+    # Read only the existing exact receipt to classify the interrupted attempt.
+    uncertain = False
+    if len(args) >= 3 and args[0] == "--delivery-id":
+        for path in pathlib.Path(state).glob("deliveries/*/"+args[1]+".json"):
+            try:
+                uncertain |= json.loads(path.read_text()).get("phase") in {"pasting", "accepted"}
+            except (OSError, ValueError):
+                uncertain = True
+    else:
+        uncertain = any(pathlib.Path(state).glob(".send-recovery-*.json"))
+    remaining = deadline-2.5-time.monotonic()
+    if remaining > 0:
+        recovery_env = dict(env, STARLING_RECOVERY_MANAGED="1", STARLING_DEADLINE_MONOTONIC=str(deadline-2.5))
+        recovery_env.pop("STARLING_RUNTIME_REQUEST_FD", None)
+        recovery_env.pop("STARLING_RUNTIME_RESPONSE_FD", None)
+        gate_read, gate_write = os.pipe()
+        recovery = subprocess.Popen(["bash", "-c", worker_script, "starling-recovery-worker",
+                                     str(gate_read), source, "send-recover"], env=recovery_env,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(gate_read,))
+        os.close(gate_read)
+        # Register the recovery group before opening its execution gate. EOF
+        # now kills both groups, including every recovery lock holder.
+        os.write(life_write, (str(recovery.pid)+"\n").encode())
+        os.write(gate_write, b"go\n")
+        os.close(gate_write)
+        try:
+            recovery.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            os.killpg(recovery.pid, signal.SIGKILL)
+            recovery.wait()
+    print("Send accepted; deadline interrupted housekeeping" if confirmed else
+          "Send deadline reached; acceptance is unproven" if uncertain else
+          "STARLING_NOT_SENT: send deadline reached; prompt was not sent", file=sys.stderr)
+    code = 0 if confirmed else 3 if uncertain else 75
+os.close(result_read)
+stop_runtime()
+os.write(life_write, b"done\n")
+os.close(life_write)
+os.waitpid(reaper, 0)
+sys.exit(code if code >= 0 else 3)
+' "$starling_source" "$state_dir" "$@"
+}
+
+cmd_send() {
+    local delivery_id=""
+    if [[ "${1:-}" == "--delivery-id" ]]; then
+        delivery_id=${2:-}
+        [[ "$delivery_id" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid delivery id" >&2; return 2; }
+        shift 2
+    fi
+    (( $# )) || { echo "Usage: starling send [--delivery-id SHA256] <id|title>" >&2; exit 2; }
+    [[ ! -t 0 ]] || { echo "starling send reads the prompt from stdin" >&2; exit 2; }
+    local id payload buffer size lock input first_line pasted=0 submitted=0 input_disabled=0 input_watchdog=""
+    local payload_sha sha_tail receipt receipt_json receipt_phase pre_marker post_marker pane extra_enters=0 deadline
+    # STARLING_HOOK is for the acceptance stand only; the default is the installed hook.
+    local prompt_hook="${STARLING_HOOK:-$HOME/.local/libexec/starling-hook}" prompt_hash prompt_base claude_id="" ack allow_enters=1
+    local send_pane send_window pane_identity paste_result buffer_loaded=0
+    local max_extra_enters=5 locked=0 render_pending=1 prompt_window window_reply recovery_marker recovery_json
+    id=$(resolve_id "$*")
+    require_live_tmux "$id"
+
+    payload=$(mktemp "$state_dir/.send.XXXXXX")
+    buffer="starling-${id}-$$-$RANDOM"
+    lock="$state_dir/.send-${id}.lock"
+    cleanup_send() {
+        if (( submitted )) && [[ -n "${recovery_marker:-}" ]]; then
+            # Ownership was durably revoked before enabling input. Retain
+            # restoration metadata if enable fails; never clear accepted text.
+            if (( input_disabled )); then
+                recovery_json=$(jq -c '.pasting=false | .chip_owned=false' "$recovery_marker") || return 1
+                persist_delivery_receipt "$recovery_marker" "$recovery_json" || return 1
+                tmux -S "$(socket_path "$id")" select-pane -e -t "$send_pane" >/dev/null 2>&1 || return 1
+                input_disabled=0
+            fi
+            rm -f "$recovery_marker"
+        fi
+        if (( locked )) && [[ -n "${recovery_marker:-}" ]]; then
+            recover_send_operation "$id" "$buffer" || true
+        fi
+        # A failed cleanup leaves the payload and ownership for the detached
+        # guard or startup recovery. Never discard the proof before recovery.
+        if [[ ! -e "${recovery_marker:-/nonexistent}" ]]; then
+            rm -f "$payload"
+            # With ownership gone there is nothing to restore. Stop the guard
+            # before releasing our lock, so it cannot start a redundant shell
+            # recovery (or recreate state directories after a completed send).
+            if [[ "$input_watchdog" =~ ^[0-9]+$ ]]; then
+                kill -- "-$input_watchdog" 2>/dev/null || true
+            fi
+        fi
+        if (( buffer_loaded && ! pasted )); then
+            bounded_command .5 tmux -S "$(socket_path "$id")" delete-buffer -b "$buffer" >/dev/null 2>&1 || true
+        fi
+        if (( locked )); then
+            # Closing the shell-owned description releases the lock. No
+            # separate unlock interpreter is needed; the runtime has no fd8.
+            exec 8>&-
+        fi
+    }
+    trap cleanup_send RETURN
+    cat >"$payload"
+    size=$(wc -c <"$payload")
+    (( size > 0 )) || { echo "Refusing to send an empty prompt" >&2; return 2; }
+    (( size <= 131072 )) || { echo "Prompt is larger than 128 KiB" >&2; return 2; }
+    read -r payload_sha sha_tail < <(sha256sum "$payload") || return 65
+    IFS= read -r first_line <"$payload" || true
+    [[ ! "$first_line" =~ ^/(model|effort|compact)([[:space:]].*)?$ ]] || {
+        echo "Use starling control-send for /model, /effort and /compact" >&2
+        return 2
+    }
+
+    exec 8>"$lock"
+    acquire_delivery_lock || { echo "Timed out waiting for the send lock; prompt was not sent" >&2; return 3; }
+    locked=1
+    recover_send_operation "$id" || {
+        echo 'STARLING_NOT_SENT: input recovery is incomplete; prompt was not sent' >&2
+        return 75
+    }
+    recover_control_operation "$id"
+    # Resolve once, under the writer lock. Every composer read/key and every
+    # later recovery must use this identity, never the moving `main` target.
+    pane_identity=$(tmux -S "$(socket_path "$id")" display-message -p -t main '#{pane_id} #{window_id}') || return 3
+    read -r send_pane send_window <<<"$pane_identity"
+    [[ "$send_pane" =~ ^%[0-9]+$ && "$send_window" =~ ^@[0-9]+$ ]] || {
+        echo 'STARLING_NOT_SENT: cannot identify Claude pane; prompt was not sent' >&2
+        return 3
+    }
+    if [[ -n "$delivery_id" ]]; then
+        receipt="$state_dir/deliveries/$id/$delivery_id.json"
+        if [[ -e "$receipt" || -L "$receipt" ]]; then
+            # A valid leaf is insufficient when a parent is a symlink. Pin
+            # and validate the same receipt directory before replay/read too.
+            ensure_delivery_receipt_dir "$state_dir" "$id" || return 65
+            [[ -f "$receipt" && ! -L "$receipt" && -O "$receipt" ]] || {
+                echo "Unsafe delivery receipt" >&2
+                return 65
+            }
+            jq -e --arg id "$id" --arg delivery "$delivery_id" --arg payload "$payload_sha" '
+                .session_id==$id and .delivery_id==$delivery and .payload_sha256==$payload and
+                (.pre_marker|type=="object") and (.accepted|type=="boolean") and
+                ((.phase == null) or
+                 (.phase == "prepared" and .accepted == false and .post_marker == null) or
+                 (.phase == "pasting" and .accepted == false and .post_marker == null) or
+                 (.phase == "accepted" and .accepted == true and (.post_marker|type=="object")))
+            ' "$receipt" >/dev/null || {
+                echo "Delivery receipt collision" >&2
+                return 65
+            }
+            receipt_phase=$(jq -r 'if .phase then .phase elif .accepted then "accepted" else "legacy-uncertain" end' "$receipt")
+            if [[ "$receipt_phase" == accepted ]]; then
+                cat "$receipt"
+                return 0
+            fi
+            if [[ "$receipt_phase" != prepared ]]; then
+                # A crashed insertion is recovered only by its saved journal
+                # boundary and exact hook evidence, never by session activity.
+                if jq -e '(.prompt_base|type=="number") and (.prompt_sha256|type=="string") and (.prompt_window|type=="object")' "$receipt" >/dev/null; then
+                    ack=$(STARLING_STATE_DIR="$state_root" prompt_hook_query "$prompt_hook" --prompt-ack "$id" "$delivery_id" \
+                        "$(jq -r '.prompt_base' "$receipt")" "$(jq -r '.claude_session_id' "$receipt")" \
+                        "$(jq -r '.prompt_sha256' "$receipt")" "$(jq -c '.prompt_window' "$receipt")") || ack='{}'
+                    if jq -e '.ack_source=="UserPromptSubmit" and (.ack_seq|type=="number")' <<<"$ack" >/dev/null; then
+                        receipt_json=$(jq -c --argjson ack "$ack" \
+                            '. + $ack | .phase="accepted" | .accepted=true | .post_marker={}' "$receipt")
+                        persist_delivery_receipt "$receipt" "$receipt_json" || {
+                            return 65
+                        }
+                        cat "$receipt"
+                        return 0
+                    fi
+                fi
+                echo "A previous exact delivery may have pasted without acceptance proof; refusing duplicate paste" >&2
+                return 3
+            fi
+        fi
+    fi
+    # Existing receipts above retain idempotency even when today's composer is
+    # blocked. New attempts refuse before hook/registry/fsync/guard work. Recheck
+    # under disabled input below; this early read grants no paste ownership.
+    input=$(current_input_text "$id" "$send_pane") || {
+        echo "Claude prompt is unavailable or a modal dialog is open; prompt was not sent" >&2
+        return 3
+    }
+    if [[ -n "$input" ]]; then
+        echo "Claude input is not empty or a modal dialog is open; prompt was not sent" >&2
+        return 3
+    fi
+    pane=$(tmux -S "$(socket_path "$id")" capture-pane -p -J -t "$send_pane") || return 3
+    if [[ "$pane" == *'[Pasted text'* ]]; then
+        echo "Claude already has a paste chip; prompt was not sent" >&2
+        return 3
+    fi
+    if [[ -n "$delivery_id" ]]; then
+        ensure_delivery_receipt_dir "$state_dir" "$id" || return 65
+        # Version skew fails before touching the composer. Old hooks may exit
+        # successfully with {}, so require the protocol and a valid digest.
+        if ! prompt_hash=$(prompt_hook_query "$prompt_hook" --prompt-digest <"$payload" |
+            jq -er 'select(.protocol=="starling-prompts-v2") | .transport_sha256 |
+                    select(type=="string" and test("^[0-9a-f]{64}$"))'); then
+            echo "Installed starling-hook does not support exact prompt acknowledgments; prompt was not sent" >&2
+            return 3
+        fi
+        # The journal is scoped to starling, not the registry's latest subprocess.
+        pre_marker=$(delivery_marker_json "$id" 2>/dev/null) || pre_marker='{}'
+        receipt_json=$(jq -cn --arg session "$id" --arg delivery "$delivery_id" \
+            --arg payload "$payload_sha" --argjson pre "$pre_marker" \
+            '{session_id:$session,delivery_id:$delivery,payload_sha256:$payload,phase:"prepared",accepted:false,pre_marker:$pre,post_marker:null}')
+        persist_delivery_receipt "$receipt" "$receipt_json" || {
+            return 65
+        }
+    fi
+    recovery_marker="$state_dir/.send-recovery-${id}.json"
+    recovery_json=$(jq -cn --arg session "$id" --arg operation "$buffer" --arg payload "$payload" --arg delivery "$delivery_id" --arg pane "$send_pane" \
+        '{session_id:$session,operation:$operation,payload:$payload,delivery_id:$delivery,pane_id:$pane,pasting:false,chip_owned:false}')
+    persist_delivery_receipt "$recovery_marker" "$recovery_json" || return 65
+    input_watchdog=$(start_input_watchdog "$id" "$buffer") || return 65
+    tmux -S "$(socket_path "$id")" select-pane -d -t "$send_pane"
+    input_disabled=1
+    # A leftover `[Pasted text]` chip can sit above an empty ❯, or make the
+    # composer unreadable. Either way a new paste would duplicate. Check the
+    # chip before current_input_text so a retryable `prepared` receipt is not
+    # hidden behind a generic modal refusal. A `pasting` receipt never reaches
+    # this check: it already recovered or fail-closed above.
+    pane=$(tmux -S "$(socket_path "$id")" capture-pane -p -J -t "$send_pane" 2>/dev/null || true)
+    if printf '%s\n' "$pane" | grep -qF '[Pasted text'; then
+        echo "Claude already has a paste chip; prompt was not sent" >&2
+        return 3
+    fi
+    input=$(current_input_text "$id" "$send_pane") || {
+        echo "Claude prompt is unavailable or a modal dialog is open; prompt was not sent" >&2
+        return 3
+    }
+    [[ -z "$input" ]] || {
+        echo "Claude input is not empty or a modal dialog is open; prompt was not sent" >&2
+        return 3
+    }
+    send_budget_available || {
+        echo 'STARLING_NOT_SENT: insufficient send deadline before paste; prompt was not sent' >&2
+        return 75
+    }
+    if [[ -n "$delivery_id" ]]; then
+        prompt_base=$(STARLING_STATE_DIR="$state_root" prompt_hook_query "$prompt_hook" --prompt-journal-base "$id") || {
+            echo "Prompt journal is unavailable; prompt was not sent" >&2
+            return 3
+        }
+        send_budget_available || {
+            echo 'STARLING_NOT_SENT: insufficient send deadline before paste; prompt was not sent' >&2
+            return 75
+        }
+        receipt_json=$(jq -c --argjson base "$prompt_base" --arg digest "$prompt_hash" --arg claude "$claude_id" \
+            '.phase="pasting" | .prompt_base=$base | .prompt_sha256=$digest | .claude_session_id=$claude' "$receipt")
+        persist_delivery_receipt "$receipt" "$receipt_json" || {
+            return 65
+        }
+        # No paste-buffer call can occur before `pasting` is durable. A crash
+        # from this point onward is conservatively uncertain.
+        delivery_before_paste
+    fi
+    # Empty composer and absence of a chip were proved under this lock.
+    # Record chip ownership before insertion, including the SIGKILL boundary.
+    recovery_json=$(jq -c '.pasting=true | .chip_owned=true' <<<"$recovery_json")
+    persist_delivery_receipt "$recovery_marker" "$recovery_json" || return 65
+    buffer_loaded=1
+    tmux -S "$(socket_path "$id")" load-buffer -b "$buffer" "$payload"
+    # Check focus in the same tmux command queue as insertion. A shell-side
+    # check followed by paste would leave another focus-change race. The
+    # branch contains only validated tmux IDs and our generated buffer name.
+    paste_result=$(tmux -S "$(socket_path "$id")" if-shell -F -t main \
+        "#{&&:#{==:#{pane_id},$send_pane},#{==:#{window_id},$send_window}}" \
+        "select-pane -e -t $send_pane ; paste-buffer -p -d -b $buffer -t $send_pane ; select-pane -d -t $send_pane" \
+        'display-message -p STARLING_PANE_CHANGED') || return 3
+    if [[ "$paste_result" == STARLING_PANE_CHANGED ]]; then
+        # The tmux false branch proves no paste occurred. Revoke cleanup
+        # ownership and restore prepared so the same delivery can retry.
+        recovery_json=$(jq -c '.pasting=false | .chip_owned=false' <<<"$recovery_json")
+        persist_delivery_receipt "$recovery_marker" "$recovery_json" || return 65
+        if [[ -n "$delivery_id" ]]; then
+            receipt_json=$(jq -c '.phase="prepared"' <<<"$receipt_json")
+            persist_delivery_receipt "$receipt" "$receipt_json" || return 65
+        fi
+        echo 'STARLING_NOT_SENT: active Claude pane changed; prompt was not sent' >&2
+        return 3
+    fi
+    pasted=1
+    # Claude's paste widget is asynchronous. An Enter in the same render tick
+    # can be discarded before the chip/composer owns the new payload. Give the
+    # exact staged input a bounded head start, then submit it.
+    sleep "${STARLING_PASTE_READY_DELAY:-0.50}" 8>&-
+    if [[ -n "$delivery_id" ]]; then
+        window_reply=$(persist_delivery_receipt "$receipt" "$receipt_json" enter-window) || return 65
+        read -r deadline prompt_window <<<"$window_reply"
+        delivery_window_open "$deadline" || {
+            echo "Prompt window expired before Enter; acceptance is unproven" >&2
+            return 3
+        }
+    fi
+    tmux -S "$(socket_path "$id")" select-pane -e -t "$send_pane" \; \
+        send-keys -t "$send_pane" Enter \; select-pane -d -t "$send_pane"
+    # The paste widget must render before any corrective screen inspection.
+    # The journal still takes precedence over every screen-based decision.
+    if [[ -z "$delivery_id" ]]; then
+        sleep "${STARLING_PASTE_SUBMIT_DELAY:-0.35}" 8>&-
+        # A wrapped chip is still a chip: never require `❯` and the marker to be on
+        # one captured line. One extra Enter is allowed only while this exact paste
+        # chip is visible. Unknown numbered/modal screens never receive a key.
+        pane=$(tmux -S "$(socket_path "$id")" capture-pane -p -J -t "$send_pane" 2>/dev/null || true)
+        if printf '%s\n' "$pane" | grep -qF '[Pasted text'; then
+            extra_enters=$((extra_enters + 1))
+            tmux -S "$(socket_path "$id")" select-pane -e -t "$send_pane" \; \
+                send-keys -t "$send_pane" Enter \; select-pane -d -t "$send_pane"
+        elif input=$(current_input_text "$id" "$send_pane" 2>/dev/null); then
+            if [[ "$input" == "$(<"$payload")" ]]; then
+                extra_enters=$((extra_enters + 1))
+                tmux -S "$(socket_path "$id")" select-pane -e -t "$send_pane" \; \
+                    send-keys -t "$send_pane" Enter \; select-pane -d -t "$send_pane"
+            fi # An empty composer needs no corrective Enter.
+        elif pane_is_workspace_trust "$pane" || pane_looks_like_other_modal "$pane"; then
+            echo "Claude opened an unknown modal after paste; prompt acceptance is unproven" >&2
+            return 3
+        fi
+        # Let Claude consume a corrective Enter before inspecting the next frame.
+        # Without this pause a stale render can make us queue another Enter after
+        # the prompt was already accepted.
+        if (( extra_enters )); then
+            sleep "${STARLING_PASTE_RETRY_DELAY:-0.35}" 8>&-
+        fi
+
+    fi
+
+    if [[ -n "$delivery_id" ]]; then
+        while delivery_window_open "$deadline"; do
+            # Evidence is checked before any screen heuristic or corrective key.
+            if ! ack=$(STARLING_STATE_DIR="$state_root" STARLING_PROMPT_DEADLINE="$deadline" prompt_hook_query "$prompt_hook" --prompt-ack "$id" "$delivery_id" \
+                "$prompt_base" "$claude_id" "$prompt_hash" "$prompt_window"); then
+                ack='{}'
+                # A failed evidence query cannot justify another key. Keep
+                # waiting for the journal until the same acceptance deadline.
+                allow_enters=0
+            fi
+            if jq -e '.ack_source=="UserPromptSubmit" and (.ack_seq|type=="number")' <<<"$ack" >/dev/null; then
+                submitted=1
+                break
+            fi
+            if (( allow_enters && extra_enters < max_extra_enters )); then
+                # Hook evidence needs no render wait. Corrective screen/key
+                # decisions still wait at least the configured render delay.
+                if (( render_pending )); then
+                    sleep "${STARLING_PASTE_SUBMIT_DELAY:-0.35}" 8>&-
+                    render_pending=0
+                fi
+                pane=$(tmux -S "$(socket_path "$id")" capture-pane -p -J -t "$send_pane" 2>/dev/null || true)
+                if pane_is_workspace_trust "$pane" || pane_looks_like_other_modal "$pane"; then
+                    allow_enters=0
+                elif printf '%s\n' "$pane" | grep -qF '[Pasted text'; then
+                    delivery_window_open "$deadline" || break
+                    extra_enters=$((extra_enters + 1))
+                    render_pending=1
+                    tmux -S "$(socket_path "$id")" select-pane -e -t "$send_pane" \; \
+                        send-keys -t "$send_pane" Enter \; select-pane -d -t "$send_pane"
+                elif input=$(current_input_text "$id" "$send_pane" 2>/dev/null) && [[ "$input" == "$(<"$payload")" ]]; then
+                    delivery_window_open "$deadline" || break
+                    extra_enters=$((extra_enters + 1))
+                    render_pending=1
+                    tmux -S "$(socket_path "$id")" select-pane -e -t "$send_pane" \; \
+                        send-keys -t "$send_pane" Enter \; select-pane -d -t "$send_pane"
+                fi
+            fi
+            sleep "${STARLING_PASTE_RETRY_DELAY:-0.35}" 8>&-
+        done
+        if (( ! submitted )); then
+            echo "Claude did not acknowledge this exact prompt through UserPromptSubmit; acceptance is unproven" >&2
+            return 3
+        fi
+    else
+        # Human compatibility path: still fail closed on unreadable composer;
+        # Automated clients use the stronger delivery-id handshake above.
+        composer_is_empty "$id" "$send_pane" || {
+            echo "Claude prompt stayed in or could not be distinguished from the composer" >&2
+            return 3
+        }
+        submitted=1
+    fi
+    recovery_json=$(jq -c '.pasting=false | .chip_owned=false' <<<"$recovery_json")
+    persist_delivery_receipt "$recovery_marker" "$recovery_json" || return 65
+    if [[ -z "$delivery_id" && -n "${STARLING_SEND_RESULT_FD:-}" ]]; then
+        printf A >&"$STARLING_SEND_RESULT_FD"
+    fi
+    if [[ -n "$delivery_id" ]]; then
+        post_marker=$(delivery_marker_json "$id" 2>/dev/null) || post_marker='{}'
+        receipt_json=$(jq -c --argjson ack "$ack" --argjson post "$post_marker" \
+            '. + $ack | .phase="accepted" | .accepted=true | .post_marker=$post' "$receipt")
+        persist_delivery_receipt "$receipt" "$receipt_json" || {
+            return 65
+        }
+    fi
+    tmux -S "$(socket_path "$id")" select-pane -e -t "$send_pane"
+    input_disabled=0
+    if [[ -n "$delivery_id" ]]; then cat "$receipt"; else printf 'Sent: %s\n' "$id"; fi
+    return 0
+}
+
+delivery_marker_json() {
+    local id=${1:?session id is required} info transcript signature="absent"
+    info=$(claude_info_for_id "$id") || return 1
+    jq -e 'type=="object" and (.sessionId|type=="string")' <<<"$info" >/dev/null || return 1
+    transcript=$(jq -r '.transcript // empty' <<<"$info")
+    if [[ -n "$transcript" && -f "$transcript" ]]; then
+        signature=$(stat -c '%s:%Y' "$transcript" 2>/dev/null || return 1)
+    fi
+    jq -cn --argjson info "$info" --arg transcript "$signature" \
+        '{session_id:$info.sessionId,status:($info.status//""),updated_at:($info.updatedAt//0),status_updated_at:($info.statusUpdatedAt//0),transcript:$transcript}'
+}
+
+composer_is_empty() {
+    local id=${1:?session id is required} text pane target=${2:-main}
+    pane=$(tmux -S "$(socket_path "$id")" capture-pane -p -J -t "$target")
+    # Claude may wrap the chip onto the row below the prompt.
+    printf '%s\n' "$pane" | grep -qF '[Pasted text' && return 1
+    if text=$(current_input_text "$id" "$target" 2>/dev/null); then
+        [[ -z "$text" ]]
+        return
+    fi
+    # Unreadable is never equivalent to empty. Delivery is confirmed by
+    # UserPromptSubmit in cmd_send, not by absence of a recognisable modal.
+    return 1
+}
+
+current_input_text() {
+    local id=${1:?session id is required} socket cursor_x cursor_y history_size pane cursor target=${2:-main}
+    socket=$(socket_path "$id")
+    cursor=$(tmux -S "$socket" display-message -p -t "$target" '#{cursor_x} #{cursor_y} #{history_size}')
+    read -r cursor_x cursor_y history_size <<<"$cursor"
+    [[ "$cursor_x" =~ ^[0-9]+$ && "$cursor_y" =~ ^[0-9]+$ ]] || {
+        echo "Unable to determine Claude input cursor" >&2
+        return 1
+    }
+    # `-e` preserves SGR attributes. Claude Code suggestions are dim glyphs
+    # while the real cursor stays at the input origin. Plain capture-pane loses
+    # that distinction and made the bridge reject an actually empty composer.
+    # The cursor bounds the composer. Start with 128 rows around it; only an
+    # absent prompt merits wider captures. The legacy history limit is only
+    # needed when unusually tall/wrapped input hides its prompt origin.
+    # A short pane already fits in the first window. Use the complete capture
+    # once, so trust dialogs and a first-row composer do not trigger retries.
+    if [[ "$history_size" =~ ^[0-9]+$ ]] && (( cursor_y + history_size <= 128 )); then
+        pane=$(tmux -S "$socket" capture-pane -p -e -J -t "$target" -S -32768 -E "$cursor_y")
+        parse_input_text "$cursor_x" <<<"$pane"
+        return $?
+    fi
+    local start=$((cursor_y - 128)) result rc
+    pane=$(tmux -S "$socket" capture-pane -p -e -J -t "$target" -S "$start" -E "$cursor_y")
+    if result=$(parse_input_text "$cursor_x" windowed <<<"$pane"); then
+        printf '%s\n' "$result"
+        return 0
+    else
+        rc=$?
+    fi
+    (( rc == 4 )) || return "$rc"
+    start=$((cursor_y - 512))
+    pane=$(tmux -S "$socket" capture-pane -p -e -J -t "$target" -S "$start" -E "$cursor_y")
+    if result=$(parse_input_text "$cursor_x" windowed <<<"$pane"); then
+        printf '%s\n' "$result"
+        return 0
+    else
+        rc=$?
+    fi
+    (( rc == 4 )) || return "$rc"
+    pane=$(tmux -S "$socket" capture-pane -p -e -J -t "$target" -S -32768 -E "$cursor_y")
+    parse_input_text "$cursor_x" <<<"$pane"
+}
+
+parse_input_text() {
+    send_python -c '
+import re
+import sys
+
+cursor_x = int(sys.argv[1])
+windowed = len(sys.argv) > 2 and sys.argv[2] == "windowed"
+raw = sys.stdin.read()
+csi = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+def visible_with_dim(line):
+    visible = []
+    dim_flags = []
+    dim = False
+    pos = 0
+    while pos < len(line):
+        match = csi.match(line, pos)
+        if match:
+            sequence = match.group(0)
+            if sequence.endswith("m"):
+                body = sequence[2:-1]
+                params = body.split(";") if body else ["0"]
+                for raw_param in params:
+                    head = raw_param.split(":", 1)[0]
+                    try:
+                        param = int(head or "0")
+                    except ValueError:
+                        continue
+                    if param == 0:
+                        dim = False
+                    elif param == 2:
+                        dim = True
+                    elif param == 22:
+                        dim = False
+            pos = match.end()
+            continue
+        if line[pos] == "\x1b":
+            visible.append("\ufffd")
+            dim_flags.append(False)
+            pos += 1
+            continue
+        visible.append(line[pos])
+        dim_flags.append(dim)
+        pos += 1
+    return "".join(visible), dim_flags
+
+# Strip attributes cheaply while locating the last prompt, then interpret
+# SGR only on that line. Output/history glyphs need no per-character walk.
+prompt = None
+after_prompt = False
+lines = raw.splitlines()
+for index in range(len(lines) - 1, -1, -1):
+    raw_line = lines[index]
+    text = csi.sub("", raw_line)
+    if text.startswith("❯"):
+        if after_prompt:
+            raise SystemExit(3)
+        # A window may start inside a soft-wrapped line; a prompt on its
+        # first row could be wrapped text, so ask for a wider capture.
+        if windowed and index == 0:
+            raise SystemExit(4)
+        prompt = visible_with_dim(raw_line)
+        break
+    after_prompt = after_prompt or bool(text.strip())
+if prompt is None:
+    raise SystemExit(4)
+
+text, dims = prompt
+start = 1
+while start < len(text) and text[start] in {" ", "\t", "\u00a0"}:
+    start += 1
+end = len(text)
+while end > start and text[end - 1] in {" ", "\t", "\u00a0"}:
+    end -= 1
+value = text[start:end]
+value_dims = dims[start:end]
+
+# A paste chip is real staged input. Other visible content is a ghost only
+# when every glyph is dim and the cursor has not moved past the input origin.
+non_space_dims = [flag for char, flag in zip(value, value_dims) if not char.isspace()]
+is_ghost = (
+    bool(value)
+    and not value.startswith("[Pasted text")
+    and cursor_x <= 2
+    and bool(non_space_dims)
+    and all(non_space_dims)
+)
+print("" if is_ghost else value)
+' "$1" "${2:-}"
+}
+
+control_composer_action() {
+    # Keep the caller lock in this bounded helper: after SIGKILL an orphan
+    # must finish its last check/key before another sender can take ownership.
+    local id=${1:?session id is required} command=${2-} action=${3:-check}
+    python3 -c '
+import json
+import math
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+socket, command, action = sys.argv[1:4]
+marker_path, operation, session_id = sys.argv[4:]
+base = ["tmux", "-S", socket]
+# Named sessions carry their title inside the top rule: "──── name ─".
+frame = re.compile(r"^[ \t]*[─━-]{3,}(?:[ \t]+\S.*?[ \t]+[─━-]+)?[ \t]*$")
+menu_row = re.compile(r"^[ \t]+(?:❯[ \t]+)?/[A-Za-z][A-Za-z0-9_:-]*(?:[ \t].*)?$")
+choice = re.compile(r"^[ \t]*(?:❯[ \t\u00a0]*)?[0-9]+[.)][ \t\u00a0]+")
+selector = re.compile(r"^[ \t]+❯[ \t\u00a0]+")
+
+def tmux(*args):
+    return subprocess.check_output(base + list(args), text=True, stderr=subprocess.DEVNULL, timeout=2)
+
+def composer_matches(lines, expected, allow_menu=False):
+    prompts = [i for i, line in enumerate(lines) if line.startswith("❯")]
+    if not prompts:
+        return False
+    prompt = prompts[-1]
+    # A single joined input line between two complete rules is the only
+    # supported geometry. Missing/clipped rules and multiline fields fail shut.
+    if prompt == 0 or prompt + 1 >= len(lines):
+        return False
+    if not frame.fullmatch(lines[prompt - 1]) or not frame.fullmatch(lines[prompt + 1]):
+        return False
+    value = lines[prompt][1:]
+    if value.startswith((" ", "\u00a0")):
+        value = value[1:]
+    # tmux -J preserves the unused cells at the right edge. Strip only
+    # ASCII space padding, on both sides of the comparison; leading/interior
+    # text, tabs and any additional joined input remain part of ownership.
+    if value.rstrip(" ") != expected.rstrip(" "):
+        return False
+    top, bottom = prompt - 1, prompt + 1
+    # Menu rows belong to the contiguous block adjoining a composer rule.
+    # A blank separator bounds history; menu-like Claude output beyond it is
+    # irrelevant. No fixed lookback, description column, or command whitelist.
+    start = top
+    while start > 0 and lines[start - 1].strip():
+        start -= 1
+    above = lines[start:top]
+    below = lines[bottom + 1:]
+    active = above + lines[top:bottom + 1] + below
+    # Historical choices above the separator, like historical slash rows,
+    # are output rather than evidence of an active modal.
+    if any("[Pasted text" in line or choice.match(line) for line in active):
+        return False
+    # A real Claude modal replaces the composer rules. With both rules and
+    # exact input proven, surrounding prose is output/status, not a whitelist:
+    # busy/completed-turn rows, right-aligned notices, configurable statuslines
+    # and mode hints all vary. Slash autocomplete can coexist with the rules,
+    # however, and only cleanup may operate while that menu remains visible.
+    for line in above + below:
+        if menu_row.fullmatch(line):
+            if not allow_menu:
+                return False
+        elif selector.match(line):
+            # An unfamiliar selected option is not a slash menu description.
+            return False
+    return True
+
+def owns_composer(expected, allow_menu=False):
+    lines = tmux("capture-pane", "-p", "-J", "-t", "main").splitlines()
+    return composer_matches(lines, expected, allow_menu)
+
+try:
+    if action == "wait":
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if owns_composer(command):
+                raise SystemExit(0)
+            time.sleep(0.1)
+        raise SystemExit(1)
+    clear = action in {"clear", "clear-compact"}
+    if not owns_composer(command, allow_menu=clear):
+        raise SystemExit(1)
+    if action == "check":
+        raise SystemExit(0)
+    keys = (["Escape", "C-u"] if action == "clear-compact" else ["C-u"]) if clear else ["Enter"]
+    if action == "submit":
+        # Keep enough lease for the bounded tmux dispatch. An expired/lost
+        # barrier must never permit Enter after waiting hooks have resumed.
+        try:
+            marker = json.loads(Path(marker_path).read_text())
+            valid = (isinstance(marker, dict) and marker.get("session_id") == session_id
+                     and marker.get("operation") == operation
+                     and type(marker.get("expires_at")) in (int, float)
+                     and math.isfinite(marker["expires_at"])
+                     and marker["expires_at"] - time.time() > 2.5)
+        except (OSError, ValueError, TypeError, KeyError):
+            valid = False
+        if not valid:
+            raise SystemExit(1)
+    # Installed PreToolUse/PermissionRequest/Elicitation hooks hold new
+    # dialogs behind our lease. This is not an atomic Claude UI transaction:
+    # a hook that passed before the lease, a prompt without a pre-display
+    # hook, a waiting hook reaching its total cap across successor leases,
+    # or an extreme scheduler stall can still race the final capture.
+    # The settling window and this last capture reduce that residual risk.
+    # tmux acknowledges queued keys, not consumption by Claude: keep the
+    # barrier briefly after dispatch too; a suspended Claude can still consume
+    # Enter after lease expiry/release. Bounded hooks cannot guarantee otherwise.
+    tmux("select-pane", "-e", "-t", "main", ";", "send-keys", "-t", "main", *keys,
+         ";", "select-pane", "-d", "-t", "main")
+    if action == "submit":
+        time.sleep(0.2)
+    if clear:
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if owns_composer(""):
+                raise SystemExit(0)
+            time.sleep(0.05)
+        raise SystemExit(1)
+except (OSError, subprocess.SubprocessError):
+    raise SystemExit(1)
+' "$(socket_path "$id")" "$command" "$action" \
+        "$state_dir/.control-send-${id}.json" "${operation:-}" "$id"
+}
+
+wait_for_control_slash_menu() {
+    control_composer_action "${1:?session id is required}" "${2:?command is required}" wait
+}
+
+control_send_barrier() {
+    local id=${1:?} operation=${2:?} action=${3:?}
+    python3 - "$state_dir/.control-send-${id}.json" "$id" "$operation" "$action" <<'PYBARRIER'
+import json
+import os
+import sys
+import time
+from pathlib import Path
+path, session_id, operation, action = sys.argv[1:]
+path = Path(path)
+if action == "create":
+    temporary = path.with_name(path.name + "." + operation)
+    try:
+        temporary.write_text(json.dumps({"session_id": session_id,
+                                        "operation": operation,
+                                        "expires_at": time.time() + 15.0}))
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+else:
+    try:
+        marker = json.loads(path.read_text())
+        if isinstance(marker, dict) and marker.get("session_id") == session_id and marker.get("operation") == operation:
+            path.unlink()
+    except (OSError, ValueError, TypeError):
+        pass
+PYBARRIER
+}
+
+recover_control_operation() {
+    # Caller holds the session send lock. Retry and watchdog deliberately use
+    # the same recovery, before a new sender can overwrite the old ownership.
+    local id=${1:?} expected=${2-} clear_draft=${3:-1} strict=${4:-0} socket owner prior command action=clear
+    socket=$(socket_path "$id")
+    owner=$(tmux -S "$socket" show-options -pqv -t main @starling_control_operation 2>/dev/null) || {
+        (( strict )) && return 1
+        return 0
+    }
+    [[ -n "$owner" ]] || return 0
+    prior=${owner%:pasted}
+    [[ -z "$expected" || "$prior" == "$expected" ]] || return 0
+    if [[ "$owner" == *:pasted && "$clear_draft" == 1 ]]; then
+        command=$(tmux -S "$socket" show-options -pqv -t main @starling_control_command 2>/dev/null || true)
+        # Enter or C-u may already have been consumed when the sender died,
+        # before it removed :pasted. With a framed empty composer and no
+        # modal/menu, only metadata cleanup remains; never send another key.
+        # This also works when command metadata is missing. A nonempty draft
+        # still requires the original command as ownership proof.
+        if control_composer_action "$id" "" check; then
+            :
+        elif [[ "$command" =~ ^/(model|effort|compact)([[:space:]].*)?$ ]]; then
+            [[ "$command" =~ ^/compact([[:space:]]|$) ]] && action=clear-compact
+            if ! control_composer_action "$id" "$command" "$action"; then
+                echo "Control draft could not be safely cleared or clearance was not confirmed" >&2
+                (( strict )) && return 1
+            fi
+        elif (( strict )); then
+            return 1
+        fi
+    fi
+    tmux -S "$socket" select-pane -e -t main \; \
+        set-option -pu -t main @starling_control_operation \; \
+        set-option -pu -t main @starling_control_command >/dev/null 2>&1 || {
+        (( strict )) && return 1
+        true
+    }
+    control_send_barrier "$id" "$prior" remove
+}
+
+cmd_control_recover() {
+    # tmux outlives the bridge's process group/cgroup. Its ownership options
+    # survive SIGKILL together with the disabled pane; a fresh bridge must
+    # recover them before accepting input. Lease expiry alone cannot do this.
+    local id socket
+    local -a ids=()
+    if (( $# )); then
+        (( $# == 1 )) && valid_session_id "$1" || {
+            echo "Usage: starling control-recover [session-id]" >&2
+            return 2
+        }
+        ids=("$1")
+    else
+        for socket in "$socket_dir"/*.sock; do
+            [[ -S "$socket" ]] || continue
+            id=${socket##*/}
+            id=${id%.sock}
+            valid_session_id "$id" && ids+=("$id")
+        done
+    fi
+    # Bash 3.2 treats an empty array expansion as unbound under nounset.
+    (( ${#ids[@]} )) || return 0
+    for id in "${ids[@]}"; do
+        # Never accumulate waits behind live senders during startup. Retry a
+        # busy/failed session separately; ownership is only read under its lock.
+        if ! (
+            exec 8>"$state_dir/.send-${id}.lock" || exit 1
+            flock -xn 8 || exit 1
+            recover_control_operation "$id" "" 1 1
+        ); then
+            printf 'DEFERRED %s\n' "$id"
+        fi
+    done
+}
+
+cmd_control_send() {
+    (( $# )) || {
+        echo "Usage: starling control-send <id|title>  # command is read from stdin" >&2
+        exit 2
+    }
+    [[ ! -t 0 ]] || { echo "starling control-send reads the command from stdin" >&2; exit 2; }
+    local id payload buffer lock command delay submitted=0 input_watchdog=""
+    local locked=0 operation socket cleanup_action=clear
+    id=$(resolve_id "$*")
+    require_live_tmux "$id"
+    socket=$(socket_path "$id")
+    payload=$(mktemp "$state_dir/.control-send.XXXXXX")
+    buffer="starling-control-${id}-$$-$RANDOM"
+    operation=$buffer
+    lock="$state_dir/.send-${id}.lock"
+    cleanup_control_send() {
+        # The detached guard checks operation identity after this lock is
+        # released, so a completed cleanup becomes an idempotent no-op.
+        if (( locked )); then
+            recover_control_operation "$id" "$operation" "$(( ! submitted ))"
+            [[ ! -e "$state_dir/.control-send-${id}.json" ]] || control_send_barrier "$id" "$operation" remove
+        fi
+        rm -f "$payload"
+        tmux -S "$socket" delete-buffer -b "$buffer" >/dev/null 2>&1 || true
+        if (( locked )); then
+            flock -u 8
+            exec 8>&-
+            locked=0
+        fi
+    }
+    trap cleanup_control_send RETURN
+    cat >"$payload"
+    command=$(<"$payload")
+    [[ "$command" != *$'\n'* && "$command" != *$'\r'* && "$command" =~ ^/(model|effort|compact)([[:space:]].*)?$ ]] || {
+        echo "Refusing an unsupported control command" >&2
+        return 2
+    }
+    (( ${#command} <= 4096 )) || { echo "Control command is too large" >&2; return 2; }
+    if [[ "$command" =~ ^/(model|effort)[[:space:]]*$ ]]; then
+        echo "Control /model and /effort require an argument; no keys were sent" >&2
+        return 2
+    fi
+    if [[ "$command" =~ ^/compact([[:space:]]|$) ]]; then
+        cleanup_action=clear-compact
+    fi
+
+    exec 8>"$lock"
+    flock -x 8
+    locked=1
+    recover_control_operation "$id"
+    tmux -S "$socket" set-option -p -t main @starling_control_operation "$operation" \; \
+        set-option -p -t main @starling_control_command "$command" || return 3
+    control_send_barrier "$id" "$operation" create || return 3
+    input_watchdog=$(start_input_watchdog "$id" "$operation" control) || return 3
+    tmux -S "$socket" select-pane -d -t main || return 3
+    composer_is_empty "$id" || {
+        echo "Claude input is not empty or a modal dialog is open; control command was not sent" >&2
+        return 3
+    }
+    tmux -S "$socket" load-buffer -b "$buffer" "$payload" || return 3
+    # Empty input is proven and client input is disabled. Record the paste
+    # intent in the same tmux queue before inserting, so SIGKILL cannot leave
+    # an inserted command that recovery still mistakes for a pre-paste draft.
+    tmux -S "$socket" set-option -p -t main @starling_control_operation "$operation:pasted" \; \
+        select-pane -e -t main \; paste-buffer -p -d -b "$buffer" -t main \; \
+        select-pane -d -t main || return 3
+    delay=${STARLING_CONTROL_SUBMIT_DELAY:-2}
+    # A killed sender must not leave a foreground sleep holding its lock.
+    sleep "$delay" 8>&-
+    if [[ "$cleanup_action" == clear-compact ]]; then
+        # Preserve compacts idle-only Escape path, after checking ownership.
+        [[ "$(current_input_text "$id" 2>/dev/null || true)" == "$command" ]] || {
+            echo "Claude input did not exactly match the requested control command; Enter withheld" >&2
+            return 4
+        }
+        tmux -S "$socket" select-pane -e -t main \; \
+            send-keys -t main Escape \; select-pane -d -t main || return 4
+        sleep 0.2 8>&-
+    else
+        # Escape interrupts an active model turn; await positive closed-menu
+        # geometry instead, including the exact text within the composer rules.
+        if ! wait_for_control_slash_menu "$id" "$command"; then
+            echo "Claude slash autocomplete did not close or composer geometry is unknown; Enter withheld" >&2
+            return 4
+        fi
+    fi
+    # Let dialogs whose pre-display hook passed before our barrier render.
+    # This mitigates, but cannot eliminate, that already-in-flight UI race.
+    sleep 0.2 8>&-
+    # Re-capture the composer with the hook barrier still held through Enter.
+    if ! control_composer_action "$id" "$command" submit; then
+        echo "Claude input or dialog changed before submission; Enter withheld" >&2
+        return 4
+    fi
+    submitted=1
+    printf "Control command submitted: %s -> %s\n" "$id" "$command"
+}
+
+cmd_question_popup() {
+    (( $# >= 2 )) || { echo "Usage: starling question-popup <id|title> <event-id>" >&2; exit 2; }
+    local event_id=${!#} target_count=$(( $# - 1 )) id socket client data_dir question marker marker_mtime
+    local helper python popup_cmd
+    [[ "$event_id" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$ ]] || {
+        echo "Invalid question event id" >&2
+        return 2
+    }
+    id=$(resolve_id "${*:1:$target_count}")
+    require_live_tmux "$id"
+    socket=$(socket_path "$id")
+    client=$(tmux -S "$socket" list-clients -F '#{client_name}' 2>/dev/null | head -n 1 || true)
+    [[ -n "$client" ]] || { echo "NO_CLIENT"; return 3; }
+
+    data_dir=${STARLING_TELEGRAM_DATA_DIR:-$HOME/.local/share/starling-telegram}
+    question="$data_dir/questions/$event_id.json"
+    marker="$data_dir/popups/$event_id.lock"
+    [[ -f "$question" && ! -L "$question" ]] || { echo "Question payload is unavailable" >&2; return 4; }
+    mkdir -p "$data_dir/popups"
+    chmod 700 "$data_dir/popups"
+    if [[ -f "$marker" ]]; then
+        marker_mtime=$(stat -c %Y "$marker" 2>/dev/null || echo 0)
+        if [[ "$marker_mtime" =~ ^[0-9]+$ ]] && (( $(date +%s) - marker_mtime > 620 )); then
+            rm -f "$marker"
+        fi
+    fi
+    if ! ( set -o noclobber; : >"$marker" ) 2>/dev/null; then
+        echo "ALREADY_SHOWN"
+        return 0
+    fi
+    chmod 600 "$marker"
+    helper=${STARLING_QUESTION_HELPER:-$data_dir/app/starling-question-tmux}
+    python=${STARLING_QUESTION_PYTHON:-$data_dir/venv/bin/python}
+    [[ -x "$helper" && -x "$python" ]] || {
+        rm -f "$marker"
+        echo "Question popup helper is not installed" >&2
+        return 4
+    }
+    printf -v popup_cmd '%q %q=%q %q=%q %q %q' /usr/bin/env \
+        STARLING_TELEGRAM_DATA_DIR "$data_dir" PYTHONPATH "$data_dir/app" "$python" "$helper"
+    printf -v popup_cmd '%s %q' "$popup_cmd" "$event_id"
+    # display-popup remains attached until its command exits. A tiny
+    # double-fork launcher detaches it completely, so no inherited pipe keeps
+    # starling/StarlingClient waiting. The helper owns normal marker cleanup; an async
+    # tmux launch failure removes the marker as well.
+    "$python" -c '
+import os, subprocess, sys
+pid = os.fork()
+if pid:
+    raise SystemExit(0)
+os.setsid()
+code = subprocess.call(sys.argv[2:], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+if code:
+    try: os.unlink(sys.argv[1])
+    except FileNotFoundError: pass
+' "$marker" tmux -S "$socket" display-popup -c "$client" -t main -E \
+        -w '90%' -h '85%' "$popup_cmd" \
+        </dev/null >/dev/null 2>&1
+    echo "SHOWN"
+}
+
+cmd_interrupt() {
+    (( $# )) || { echo "Usage: starling interrupt <id|title>" >&2; exit 2; }
+    local id lock
+    id=$(resolve_id "$*")
+    require_live_tmux "$id"
+    lock="$state_dir/.send-${id}.lock"
+    exec 8>"$lock"
+    flock -x 8
+    tmux -S "$(socket_path "$id")" send-keys -t main C-c
+    flock -u 8
+    printf 'Interrupted: %s\n' "$id"
+}
+
+pane_is_workspace_trust() {
+    local pane=$1 flat
+    # Use the visible pane only. The safety-check sentence can scroll off a
+    # short Claude window; the two options plus the cursor on choice 1 are
+    # unique to this dialog. Scrollback is unsafe: after confirmation the old
+    # text would still match and Enter would land in the composer.
+    flat=$(printf '%s' "$pane" | tr -d '\n')
+    [[ "$flat" == *"Yes, I trust this folder"* ]] || return 1
+    [[ "$flat" == *"No, exit"* ]] || return 1
+    printf '%s\n' "$pane" | grep -qE '❯[[:space:] ]*1\.' || return 1
+    if [[ "$flat" == *"Is this a project you created or one you trust?"* \
+       || "$flat" == *"Quick safety check"* \
+       || "$flat" == *"Enter to confirm"* ]]; then
+        return 0
+    fi
+    return 1
+}
+
+# Claude Code asks how to continue a conversation whose prompt cache expired:
+#   long-session  "This session is 2d 12h old and 183k tokens." (on /resume)
+#   idle          "Resume this conversation?" (on the first input after idling;
+#                 Claude Code >= 2.1.330, "Your unsent message will still be
+#                 there after you answer")
+# Match the semantic shape (title, body anchor, known option labels), not the
+# exact wording or numbering, which change between Claude Code builds. Prints
+# "<kind>\t<selected row>\t<option keys in screen order>", e.g.
+# "idle\t1\tresume,new". A Telegram callback never presses Enter on a survey,
+# permission prompt, onboarding screen, or an unrelated dialog.
+resume_choice_fields() {
+    local pane=$1 flat kind
+    flat=$(printf '%s' "$pane" | tr -d '\n')
+    if [[ "$flat" == *"Resume this conversation?"* \
+          && "$flat" == *"This conversation has been inactive for "* ]]; then
+        kind=idle
+    elif [[ "$flat" == *"This session is "*" old and "*" tokens."* \
+          && "$flat" == *"Resume full session as-is"* ]]; then
+        kind=long-session
+    else
+        return 1
+    fi
+    printf '%s\n' "$pane" | awk -v kind="$kind" '
+        {
+            line = $0; selected = 0
+            gsub(/\302\240/, " ", line)
+            if (line ~ /^[[:space:]]*❯/) { selected = 1; sub(/^[[:space:]]*❯[[:space:]]*/, "", line) }
+            else sub(/^[[:space:]]+/, "", line)
+            sub(/^[0-9]+\.[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            key = ""
+            if (line ~ /^Resume from summary/) key = "summary"
+            else if (line ~ /^Resume full session/) key = "full"
+            else if (line ~ /^Don.t ask/) key = "never"
+            else if (line == "Resume") key = "resume"
+            else if (line ~ /^Start a new conversation/) key = "new"
+            if (key == "" || seen[key]) next
+            seen[key] = 1; n += 1; keys = keys (n > 1 ? "," : "") key
+            if (selected) chosen = n
+        }
+        END {
+            if (kind == "idle" && !(seen["resume"] && seen["new"])) exit 1
+            if (kind == "long-session" && !(seen["summary"] && seen["full"])) exit 1
+            if (!chosen) exit 1
+            printf "%s\t%d\t%s\n", kind, chosen, keys
+        }'
+}
+
+# Claude Code's background-task footer can take the keyboard focus: from an
+# empty composer, Down moves to the "N background tasks" row ("enter to view
+# tasks") and again into the agent list ("↑/↓ to select"). Any attached client
+# can do it (the owner's own tmux window, 23.11). Input then reaches the list,
+# not Claude, so a paste must wait. Prints "pill" or "list".
+# Lines under the composer's bottom rule: the footer and, when focused, the
+# agent list. Answer text above the composer must never decide focus.
+pane_footer() {
+    printf '%s\n' "$1" | awk '/^[[:space:]]*(─)+[[:space:]]*$/ { tail = ""; next } { tail = tail $0 "\n" } END { printf "%s", tail }'
+}
+
+pane_tasks_focus() {
+    local footer
+    footer=$(pane_footer "$1")
+    if printf '%s\n' "$footer" | grep -q '↑/↓ to select' \
+        && printf '%s\n' "$footer" | grep -qE '^[[:space:]]*❯ ● main'; then
+        printf '%s\n' list
+    elif printf '%s\n' "$footer" | grep -qE 'background tasks? .*enter to view tasks'; then
+        printf '%s\n' pill
+    else
+        return 1
+    fi
+}
+
+resume_choice_index() {
+    local fields
+    fields=$(resume_choice_fields "$1") || return 1
+    fields=${fields#*$'\t'}
+    printf '%s\n' "${fields%%$'\t'*}"
+}
+
+pane_is_resume_choice() {
+    resume_choice_fields "$1" >/dev/null
+}
+
+# One line the owner can act on: how long it idled, size, share of the limit.
+resume_choice_detail() {
+    local flat
+    flat=$(printf '%s' "$1" | tr -s '\n ' '  ')
+    printf '%s\n' "$flat" | grep -oE "This conversation has been inactive for .{1,40} and is [0-9.,]+[kKmM]? tokens long\.( Resuming it will use (about [0-9]+%|all) of your 5-hour usage limit\.)?|This session is .{1,20} old and [0-9.,]+[kKmM]? tokens\." | head -1
+}
+
+resume_choice_json() {
+    local pane=$1 fields kind keys detail
+    fields=$(resume_choice_fields "$pane") || return 1
+    kind=${fields%%$'\t'*}
+    keys=${fields##*$'\t'}
+    detail=$(resume_choice_detail "$pane")
+    jq -cn --arg hint "$kind" --arg keys "$keys" --arg detail "$detail" \
+        '{class:"resume-choice",hint:$hint,options:($keys|split(",")),detail:$detail}'
+}
+
+model_switch_choice_fields() {
+    local pane=$1 flat target selected yes_count no_count
+    # Claude Code 2.1.227 does not append /model to the transcript until this
+    # confirmation is answered. Bind the action to the complete semantic
+    # shape and to the display name repeated in both the warning and choice 1.
+    # A generic numbered dialog must never become remotely keyable.
+    flat=$(printf '%s' "$pane" | tr '\n' ' ' | tr -s '[:space:]' ' ')
+    [[ "$flat" == *"Switch model?"* ]] || return 1
+    [[ "$flat" == *"Your next response will be slower and use more tokens"* ]] || return 1
+    [[ "$flat" == *"This conversation is cached for the current model."* ]] || return 1
+    [[ "$flat" == *"means the full history gets re-read on your next message."* ]] || return 1
+
+    yes_count=$(printf '%s\n' "$pane" |
+        sed -nE '/^[[:space:] ]*(❯[[:space:] ]*)?1\.[[:space:] ]*Yes, switch to .+$/p' |
+        wc -l | tr -d ' ')
+    no_count=$(printf '%s\n' "$pane" |
+        sed -nE '/^[[:space:] ]*(❯[[:space:] ]*)?2\.[[:space:] ]*No, go back[[:space:] ]*$/p' |
+        wc -l | tr -d ' ')
+    [[ "$yes_count" == 1 && "$no_count" == 1 ]] || return 1
+    target=$(printf '%s\n' "$pane" |
+        sed -nE 's/^[[:space:] ]*(❯[[:space:] ]*)?1\.[[:space:] ]*Yes, switch to (.+[^[:space:] ])[[:space:] ]*$/\2/p')
+    [[ -n "$target" && "$target" != *$'\n'* && ${#target} -le 100 ]] || return 1
+    [[ "$target" =~ ^[A-Za-z0-9][A-Za-z0-9._:/+\ -]*$ ]] || return 1
+    [[ "$flat" == *"Switching to ${target} means the full"* ]] || return 1
+    selected=$(printf '%s\n' "$pane" |
+        sed -nE 's/^[[:space:] ]*❯[[:space:] ]*([12])\..*/\1/p')
+    [[ "$selected" =~ ^[12]$ ]] || return 1
+    printf '%s\t%s\n' "$target" "$selected"
+}
+
+pane_is_model_switch_choice() {
+    model_switch_choice_fields "$1" >/dev/null
+}
+
+pane_looks_like_other_modal() {
+    local pane=$1 flat
+    pane_is_workspace_trust "$pane" && return 1
+    printf '%s\n' "$pane" | grep -qE '❯[[:space:] ]*[0-9]+\.' && return 0
+    # Newer dialogs render options without numbers; their key guide remains.
+    flat=$(printf '%s' "$pane" | tr -d '\n')
+    [[ "$flat" == *"Enter to confirm"* && "$flat" == *"Esc to "* ]] && return 0
+    return 1
+}
+
+pane_is_hook_wait() {
+    local pane=$1 flat
+    pane_is_workspace_trust "$pane" && return 1
+    flat=$(printf '%s' "$pane" | tr -d '\n')
+    if [[ "$flat" == *"Allow"* ]] && [[ "$flat" == *"Deny"* || "$flat" == *"Don't allow"* || "$flat" == *"Reject"* ]]; then
+        printf '%s\n' "$pane" | grep -qE '❯[[:space:] ]*[0-9]+\.' || return 1
+        return 0
+    fi
+    if [[ "$flat" == *"AskUserQuestion"* || "$flat" == *"вопрос Claude"* || "$flat" == *"Claude ожидает"* ]]; then
+        return 0
+    fi
+    return 1
+}
+
+session_has_pending_hook() {
+    local id=${1:?session id is required} data_dir question payload
+    data_dir=${STARLING_TELEGRAM_DATA_DIR:-$HOME/.local/share/starling-telegram}
+    [[ -d "$data_dir/questions" ]] || return 1
+    shopt -s nullglob
+    for question in "$data_dir/questions"/*.json; do
+        [[ -f "$question" && ! -L "$question" ]] || continue
+        payload=$(jq -r '.session_id // empty' "$question" 2>/dev/null || true)
+        [[ "$payload" == "$id" ]] || continue
+        return 0
+    done
+    return 1
+}
+
+
+auto_mode_setup_plan() {
+    # The production module ships with the bridge; repository fallback is for
+    # local tests and direct checkout use. No acceptance code is imported.
+    printf '%s' "$1" | python3 -c '
+import importlib.util, json, pathlib, sys
+source = pathlib.Path(sys.argv[1]).resolve()
+paths = [pathlib.Path.home()/".local/share/starling-telegram/app/starling/auto_mode.py",
+         source.parent.parent/"starling/auto_mode.py", pathlib.Path(sys.argv[2])]
+path = next((path for path in paths if path.is_file()), None)
+if path is None:
+    print("Optional setup recognizer is unavailable", file=sys.stderr)
+    sys.exit(65)
+spec = importlib.util.spec_from_file_location("starling_auto_mode", path)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+plan = module.decline_auto_setup(sys.stdin.read(), full_screen=True)
+print(json.dumps(plan))
+sys.exit(0 if plan["status"] == "decline" else 65)
+' "$starling_source" "${host_auto_mode_source:-}"
+}
+
+cmd_auto_mode_not_now() (
+    (( $# == 1 )) || { echo 'Usage: starling auto-mode-not-now <session>' >&2; return 2; }
+    local id socket pane verified plan key expected selected step=0
+    id=$(resolve_id "$1")
+    require_live_tmux "$id"
+    socket=$(socket_path "$id")
+    exec 8>"$state_dir/.send-${id}.lock"
+    flock -x 8
+    while (( step < 3 )); do
+        pane=$(tmux -S "$socket" capture-pane -p -J -t main) || return 65
+        if ! plan=$(auto_mode_setup_plan "$pane"); then
+            printf 'Refusing Not now: %s\n' "${plan:-screen unavailable}" >&2
+            return 65
+        fi
+        selected=$(jq -r '.options[] | select(.selected) | .number' <<<"$plan")
+        if [[ -n "${expected:-}" && "$selected" != "$expected" ]]; then
+            echo 'Refusing Not now: selection changed unexpectedly' >&2
+            return 65
+        fi
+        key=$(jq -r '.keys[0]' <<<"$plan")
+        case "$key" in
+            Down) expected=$((selected+1)) ;;
+            Up) expected=$((selected-1)) ;;
+            Enter) [[ $(jq -r '.options[] | select(.selected) | .label' <<<"$plan") == 'Not now' ]] || return 65 ;;
+            *) echo 'Refusing Not now: unrecognised navigation' >&2; return 65 ;;
+        esac
+        verified=$(tmux -S "$socket" capture-pane -p -J -t main) || return 65
+        [[ "$verified" == "$pane" ]] || {
+            echo 'Refusing Not now: screen changed before key' >&2
+            return 65
+        }
+        tmux -S "$socket" send-keys -t main "$key"
+        sleep 0.1 8>&-
+        if [[ "$key" == Enter ]]; then
+            for step in {1..20}; do
+                pane=$(tmux -S "$socket" capture-pane -p -J -t main) || return 69
+                if [[ "$pane" != *'Teach auto mode about your environment?'* ]]; then
+                    echo 'Optional auto mode setup closed (Not now)'
+                    return 0
+                fi
+                sleep 0.1 8>&-
+            done
+            echo 'Not now was sent, but setup did not close' >&2
+            return 69
+        fi
+        step=$((step+1))
+    done
+    echo 'Refusing Not now: selection did not converge' >&2
+    return 65
+)
+
+# Cheap guard for the fast "ready" path. Deliberately broader than the
+# recognisers in classify_tui_json: an ambiguous frame takes the full path.
+# The agent list puts "❯ ● main" under the composer: read as a composer it
+# looks like typed text and prevents the focus card from appearing.
+pane_may_be_plain_composer() {
+    local pane=$1 flat
+    flat=${pane//$'\n'/}
+    # Spawn the footer parser only when its words are on screen at all.
+    if [[ "$flat" == *"↑/↓ to select"* || "$flat" == *"enter to view tasks"* ]] \
+        && pane_tasks_focus "$pane" >/dev/null; then
+        return 1
+    fi
+    [[ "$flat" != *"Yes, I trust this folder"* \
+       && "$flat" != *"Allow"* && "$flat" != *"AskUserQuestion"* \
+       && "$flat" != *"вопрос Claude"* && "$flat" != *"Claude ожидает"* \
+       && "$flat" != *"This session is "* && "$flat" != *"Switch model?"* \
+       && "$flat" != *"Resume this conversation?"* && "$flat" != *"Enter to confirm"* \
+       && "$flat" != *"[Pasted text"* \
+       && ! "$pane" =~ ❯[[:space:] ]*[0-9]+\. ]]
+}
+
+classify_tui_json() {
+    local id=${1:?session id is required} socket pane status
+    local model_state model_target model_selected
+    local focus
+    local hook_pending=0 composer_checked=0 flat service_active=false
+    if ! valid_session_id "$id"; then
+        printf '%s\n' '{"class":"unreadable","hint":"bad-id"}'
+        return 0
+    fi
+    socket=$(socket_path "$id" 2>/dev/null || true)
+    if [[ -n "${2:-}" ]]; then
+        # inspect already owns a systemd/registry snapshot; do not query again.
+        IFS=$'\t' read -r service_active status < <(
+            jq -r '[.active, (.claude.status // "")] | @tsv' <<<"$2"
+        )
+    else
+        systemctl --user is-active --quiet "starling-${id}.service" && service_active=true
+    fi
+    if [[ -z "$socket" || "$service_active" != true ]] \
+        || [[ ! -S "$socket" ]] \
+        || ! tmux -S "$socket" has-session -t main >/dev/null 2>&1; then
+        printf '%s\n' '{"class":"unreadable","hint":"no-tmux"}'
+        return 0
+    fi
+    pane=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null || true)
+    flat=${pane//$'\n'/}
+    session_has_pending_hook "$id" && hook_pending=1
+    # The ordinary composer needs none of the modal parsers. These cheap
+    # guards are deliberately broader than their recognisers below: ambiguous
+    # frames still take the complete path, including its original precedence.
+    if (( ! hook_pending )) && pane_may_be_plain_composer "$pane"; then
+        composer_checked=1
+        if current_input_text "$id" >/dev/null 2>&1; then
+            printf '%s\n' '{"class":"ready","hint":"composer"}'
+            return 0
+        fi
+    fi
+    if pane_is_workspace_trust "$pane"; then
+        printf '%s\n' '{"class":"trust","hint":"workspace-trust"}'
+        return 0
+    fi
+    if (( hook_pending )) || pane_is_hook_wait "$pane"; then
+        printf '%s\n' '{"class":"hook-wait","hint":"permission-or-question"}'
+        return 0
+    fi
+    if pane_is_resume_choice "$pane"; then
+        resume_choice_json "$pane"
+        return 0
+    fi
+    if model_state=$(model_switch_choice_fields "$pane"); then
+        model_target=${model_state%$'\t'*}
+        model_selected=${model_state##*$'\t'}
+        jq -cn --arg target "$model_target" --argjson selected "$model_selected" \
+            '{class:"model-switch-choice",hint:"history-reread",target:$target,selected:$selected}'
+        return 0
+    fi
+    if [[ "$pane" == *'Teach auto mode about your environment?'* ]] && auto_mode_setup_plan "$pane" >/dev/null; then
+        printf '%s\n' '{"class":"unknown-modal","hint":"auto-mode-setup","autoModeSetup":true}'
+        return 0
+    fi
+    if pane_looks_like_other_modal "$pane"; then
+        printf '%s\n' '{"class":"unknown-modal","hint":"numbered-choice"}'
+        return 0
+    fi
+    if printf '%s\n' "$pane" | grep -qF '[Pasted text'; then
+        printf '%s\n' '{"class":"paste-chip","hint":"paste-chip"}'
+        return 0
+    fi
+    if focus=$(pane_tasks_focus "$pane"); then
+        jq -cn --arg hint "$focus" '{class:"tasks-focus",hint:$hint}'
+        return 0
+    fi
+    if (( ! composer_checked )) && current_input_text "$id" >/dev/null 2>&1; then
+        printf '%s\n' '{"class":"ready","hint":"composer"}'
+        return 0
+    fi
+    if [[ -z "${2:-}" ]]; then
+        status=$(claude_info_for_id "$id" | jq -r '.status // empty' 2>/dev/null || true)
+    fi
+    if [[ "$status" == busy ]]; then
+        printf '%s\n' '{"class":"busy","hint":"generating"}'
+        return 0
+    fi
+    printf '%s\n' '{"class":"busy","hint":"no-composer"}'
+    return 0
+}
+
+cmd_resume_choice() {
+    (( $# >= 2 )) || {
+        echo "Usage: starling resume-choice <id|title> <summary|full|resume|new|cancel>" >&2
+        return 2
+    }
+    local choice=${!#}
+    set -- "${@:1:$(($# - 1))}"
+    case "$choice" in
+        summary|full|resume|new|cancel) ;;
+        *) echo "Unsupported resume choice: $choice" >&2; return 2 ;;
+    esac
+
+    local id lock socket pane fields kind keys selected target direction expected step deadline
+    id=$(resolve_id "$*")
+    require_live_tmux "$id"
+    socket=$(socket_path "$id")
+    lock="$state_dir/.send-${id}.lock"
+    exec 8>"$lock"
+    flock -x 8
+
+    pane=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null || true)
+    if ! fields=$(resume_choice_fields "$pane"); then
+        echo "Refusing resume choice: no resume dialog is visible" >&2
+        flock -u 8
+        return 65
+    fi
+    kind=${fields%%$'\t'*}
+    keys=${fields##*$'\t'}
+
+    if [[ "$choice" == cancel ]]; then
+        tmux -S "$socket" send-keys -t main Escape
+    else
+        target=$(tr ',' '\n' <<<"$keys" | grep -nxF -- "$choice" | cut -d: -f1)
+        if [[ -z "$target" ]]; then
+            echo "Refusing resume choice: '$choice' is not offered by this dialog" >&2
+            flock -u 8
+            return 65
+        fi
+        selected=$(resume_choice_index "$pane")
+        step=0
+        while [[ "$selected" != "$target" ]]; do
+            ((step+=1))
+            (( step <= 3 )) || {
+                echo "Refusing resume choice: selection did not converge" >&2
+                flock -u 8
+                return 69
+            }
+            if (( selected < target )); then
+                direction=Down
+                expected=$((selected + 1))
+            else
+                direction=Up
+                expected=$((selected - 1))
+            fi
+            tmux -S "$socket" send-keys -t main "$direction"
+            sleep "${STARLING_RESUME_KEY_DELAY:-0.10}"
+            pane=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null || true)
+            if ! selected=$(resume_choice_index "$pane") || [[ "$selected" != "$expected" ]]; then
+                echo "Refusing resume choice: the dialog changed while moving selection" >&2
+                flock -u 8
+                return 69
+            fi
+        done
+        # The idle dialog ignores Enter for a second after it appears, so a
+        # keystroke meant for the composer cannot pick an option by accident.
+        [[ "$kind" == idle ]] && sleep "${STARLING_RESUME_GRACE_SECONDS:-1.2}"
+        # Re-read immediately before Enter.  Even after a safe navigation key,
+        # a human tmux client or a new Claude frame may have changed the pane.
+        pane=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null || true)
+        if ! selected=$(resume_choice_index "$pane") || [[ "$selected" != "$target" ]]; then
+            echo "Refusing resume choice: the selected row changed before confirmation" >&2
+            flock -u 8
+            return 69
+        fi
+        tmux -S "$socket" send-keys -t main Enter
+    fi
+
+    deadline=$((SECONDS + ${STARLING_RESUME_CONFIRM_SECONDS:-3}))
+    while (( SECONDS <= deadline )); do
+        sleep "${STARLING_RESUME_POLL_SECONDS:-0.10}"
+        pane=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null || true)
+        if ! pane_is_resume_choice "$pane"; then
+            # "Your unsent message will still be there after you answer": the
+            # message that met the idle dialog waits in the composer. Send it.
+            if [[ "$kind" == idle && ( "$choice" == resume || "$choice" == new ) ]] \
+                    && [[ -n "$(current_input_text "$id" 2>/dev/null)" ]]; then
+                tmux -S "$socket" send-keys -t main Enter
+                flock -u 8
+                printf 'Resume choice applied: %s -> %s; waiting message sent\n' "$id" "$choice"
+                return 0
+            fi
+            flock -u 8
+            printf 'Resume choice applied: %s -> %s\n' "$id" "$choice"
+            return 0
+        fi
+    done
+    echo "Resume choice was sent, but the dialog is still visible" >&2
+    flock -u 8
+    return 69
+}
+
+# Return the keyboard focus from the background-task footer to the composer.
+# Each Up moves one row; the loop re-reads the screen after every key and stops
+# on the composer, so an extra Up never recalls prompt history.
+cmd_focus_composer() {
+    (( $# >= 1 )) || { echo "Usage: starling focus-composer <id|title>" >&2; return 2; }
+    local id lock socket pane step
+    id=$(resolve_id "$*")
+    require_live_tmux "$id"
+    socket=$(socket_path "$id")
+    lock="$state_dir/.send-${id}.lock"
+    exec 8>"$lock"
+    flock -x 8
+    for (( step = 0; step <= ${STARLING_FOCUS_MAX_STEPS:-8}; step++ )); do
+        pane=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null || true)
+        if ! pane_tasks_focus "$pane" >/dev/null; then
+            if current_input_text "$id" >/dev/null 2>&1; then
+                flock -u 8
+                printf 'Composer focused: %s after %d key(s)\n' "$id" "$step"
+                return 0
+            fi
+            echo "Refusing focus change: neither the composer nor the task footer has the focus" >&2
+            flock -u 8
+            return 65
+        fi
+        (( step < ${STARLING_FOCUS_MAX_STEPS:-8} )) || break
+        tmux -S "$socket" send-keys -t main Up
+        # A slow redraw must not earn another Up: on the composer an extra Up
+        # recalls prompt history. Wait for the frame to change (bounded); an
+        # unchanged frame stops here instead of pressing again.
+        local waited=0 after=$pane
+        while [[ "$after" == "$pane" ]] && (( waited < ${STARLING_FOCUS_REDRAW_STEPS:-15} )); do
+            sleep "${STARLING_FOCUS_KEY_DELAY:-0.1}"
+            after=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null || true)
+            waited=$((waited + 1))
+        done
+        if [[ "$after" == "$pane" ]]; then
+            echo "The screen did not redraw after Up; no further key sent" >&2
+            flock -u 8
+            return 69
+        fi
+    done
+    echo "The task footer kept the focus" >&2
+    flock -u 8
+    return 69
+}
+
+cmd_model_switch_choice() {
+    (( $# == 4 )) || {
+        echo "Usage: starling model-switch-choice <id> <yes|no> --expected-target <display-name>" >&2
+        return 2
+    }
+    local raw_id=$1 choice=$2 option=$3 expected_target=$4
+    [[ "$option" == --expected-target ]] || {
+        echo "Usage: starling model-switch-choice <id> <yes|no> --expected-target <display-name>" >&2
+        return 2
+    }
+    case "$choice" in
+        yes|no) ;;
+        *) echo "Unsupported model-switch choice: $choice" >&2; return 2 ;;
+    esac
+    [[ -n "$expected_target" && ${#expected_target} -le 100 ]] || {
+        echo "Invalid expected model target" >&2
+        return 2
+    }
+
+    local id lock socket pane state target selected wanted direction expected step
+    id=$(resolve_id "$raw_id")
+    require_live_tmux "$id"
+    socket=$(socket_path "$id")
+    lock="$state_dir/.send-${id}.lock"
+    exec 8>"$lock"
+    flock -x 8
+
+    pane=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null || true)
+    if ! state=$(model_switch_choice_fields "$pane"); then
+        echo "Refusing model switch: the exact confirmation dialog is not visible" >&2
+        flock -u 8
+        return 65
+    fi
+    target=${state%$'\t'*}
+    selected=${state##*$'\t'}
+    if [[ "$target" != "$expected_target" ]]; then
+        echo "Refusing model switch: the visible target changed" >&2
+        flock -u 8
+        return 65
+    fi
+    [[ "$choice" == yes ]] && wanted=1 || wanted=2
+    step=0
+    while [[ "$selected" != "$wanted" ]]; do
+        ((step+=1))
+        (( step <= 1 )) || {
+            echo "Refusing model switch: selection did not converge" >&2
+            flock -u 8
+            return 69
+        }
+        if (( selected < wanted )); then
+            direction=Down
+            expected=$((selected + 1))
+        else
+            direction=Up
+            expected=$((selected - 1))
+        fi
+        tmux -S "$socket" send-keys -t main "$direction"
+        sleep "${STARLING_MODEL_SWITCH_KEY_DELAY:-0.10}"
+        pane=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null || true)
+        if ! state=$(model_switch_choice_fields "$pane"); then
+            echo "Refusing model switch: the dialog changed while moving selection" >&2
+            flock -u 8
+            return 69
+        fi
+        target=${state%$'\t'*}
+        selected=${state##*$'\t'}
+        if [[ "$target" != "$expected_target" || "$selected" != "$expected" ]]; then
+            echo "Refusing model switch: the target or selected row changed" >&2
+            flock -u 8
+            return 69
+        fi
+    done
+
+    pane=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null || true)
+    if ! state=$(model_switch_choice_fields "$pane"); then
+        echo "Refusing model switch: the dialog changed before confirmation" >&2
+        flock -u 8
+        return 69
+    fi
+    target=${state%$'\t'*}
+    selected=${state##*$'\t'}
+    if [[ "$target" != "$expected_target" || "$selected" != "$wanted" ]]; then
+        echo "Refusing model switch: the final target is not exact" >&2
+        flock -u 8
+        return 69
+    fi
+    tmux -S "$socket" send-keys -t main Enter
+
+    local attempt=0
+    while (( attempt < 20 )); do
+        ((attempt+=1))
+        sleep "${STARLING_MODEL_SWITCH_CONFIRM_POLL:-0.10}"
+        pane=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null || true)
+        if ! state=$(model_switch_choice_fields "$pane"); then
+            flock -u 8
+            printf 'Model switch choice submitted: %s -> %s (%s)\n' "$id" "$choice" "$expected_target"
+            return 0
+        fi
+        target=${state%$'\t'*}
+        [[ "$target" == "$expected_target" ]] || {
+            echo "Model switch confirmation changed after Enter" >&2
+            flock -u 8
+            return 69
+        }
+    done
+    echo "Model switch confirmation did not close in time" >&2
+    flock -u 8
+    return 69
+}
+
+cmd_key() {
+    (( $# >= 2 )) || { echo "Usage: starling key <id|title> <Escape|Enter|Up|Down|Tab|1..9>" >&2; exit 2; }
+    local key=${!#}
+    set -- "${@:1:$(($# - 1))}"
+    case "$key" in
+        Escape|Enter|Up|Down|Tab|[1-9]) ;;
+        *) echo "Unsupported control key: $key" >&2; return 2 ;;
+    esac
+    local id lock
+    id=$(resolve_id "$*")
+    require_live_tmux "$id"
+    lock="$state_dir/.send-${id}.lock"
+    exec 8>"$lock"
+    flock -x 8
+    tmux -S "$(socket_path "$id")" send-keys -t main "$key"
+    flock -u 8
+    printf 'Key sent: %s -> %s\n' "$id" "$key"
+}
+
+cmd_capture() {
+    (( $# )) || { echo "Usage: starling capture <id|title> [lines]" >&2; exit 2; }
+    local lines=80
+    if [[ "${!#}" =~ ^[0-9]+$ ]]; then
+        lines=${!#}
+        set -- "${@:1:$(($# - 1))}"
+    fi
+    (( lines >= 1 && lines <= 2000 )) || { echo "Lines must be between 1 and 2000" >&2; exit 2; }
+    local id
+    id=$(resolve_id "$*")
+    require_live_tmux "$id"
+    tmux -S "$(socket_path "$id")" capture-pane -p -t main -S "-$lines"
+}
+
+canonicalize_add_dirs() {
+    # systemd-run persists Claude argv after starling and its parent have exited.
+    # An inherited /proc/self/fd/N is therefore useful only as an atomic input:
+    # resolve it while open and persist the stable exact directory instead.
+    local index value canonical
+    for ((index=0; index<${#session_claude_args[@]}; index++)); do
+        case "${session_claude_args[index]}" in
+            --add-dir)
+                (( index + 1 < ${#session_claude_args[@]} )) \
+                    || { echo "--add-dir requires a directory" >&2; return 2; }
+                value=${session_claude_args[index+1]}
+                [[ -n "$value" && "$value" != -* ]] \
+                    || { echo "--add-dir requires a directory" >&2; return 2; }
+                canonical=$(realpath "$value" 2>/dev/null) \
+                    || { echo "Cannot resolve --add-dir: $value" >&2; return 1; }
+                [[ -d "$canonical" ]] \
+                    || { echo "Refusing non-directory --add-dir: $value" >&2; return 1; }
+                case "$value" in
+                    /proc/self/fd/[0-9]*|/dev/fd/[0-9]*) ;;
+                    *) [[ "$value" == "$canonical" ]] \
+                        || { echo "Refusing symlink/non-canonical --add-dir: $value" >&2; return 1; } ;;
+                esac
+                session_claude_args[index+1]=$canonical
+                index=$((index + 1))
+                ;;
+            --add-dir=*)
+                value=${session_claude_args[index]#--add-dir=}
+                [[ -n "$value" ]] \
+                    || { echo "--add-dir requires a directory" >&2; return 2; }
+                canonical=$(realpath "$value" 2>/dev/null) \
+                    || { echo "Cannot resolve --add-dir: $value" >&2; return 1; }
+                [[ -d "$canonical" ]] \
+                    || { echo "Refusing non-directory --add-dir: $value" >&2; return 1; }
+                case "$value" in
+                    /proc/self/fd/[0-9]*|/dev/fd/[0-9]*) ;;
+                    *) [[ "$value" == "$canonical" ]] \
+                        || { echo "Refusing symlink/non-canonical --add-dir: $value" >&2; return 1; } ;;
+                esac
+                session_claude_args[index]="--add-dir=$canonical"
+                ;;
+        esac
+    done
+}
+
+cmd_new() {
+    local detach=0 json=0 worktree_mode=auto base_spec=""
+    while (( $# )); do
+        case "$1" in
+            --detach) detach=1; shift ;;
+            --json) json=1; shift ;;
+            --same-dir) worktree_mode=no; shift ;;
+            --worktree) worktree_mode=yes; shift ;;
+            --base)
+                (( $# >= 2 )) || { echo "--base requires current, default, or a Git ref" >&2; exit 2; }
+                base_spec=$2
+                shift 2
+                ;;
+            --) shift; break ;;
+            -*) echo "Unknown new option: $1" >&2; exit 2 ;;
+            *) break ;;
+        esac
+    done
+
+    local requested=${1:?project name or path is required}
+    shift
+    local source_dir workdir project title id branch mode
+    local current_sha default_ref default_sha base_ref base_sha dirty_count ahead behind fetch_age common_git_dir
+    local resume_requested=0 resume_uuid=""
+    local -a title_parts=()
+
+    while (( $# )); do
+        if [[ "$1" == "--" ]]; then
+            shift
+            session_claude_args=("$@")
+            break
+        fi
+        title_parts+=("$1")
+        shift
+    done
+
+    canonicalize_add_dirs
+
+    parse_resume_args "${session_claude_args[@]}"
+    refuse_resume_if_active "$resume_uuid"
+    if (( resume_requested )) && [[ -n "$base_spec" ]]; then
+        echo "--base cannot be changed while resuming an existing Claude transcript" >&2
+        exit 2
+    fi
+
+    if (( detach == 0 )) && [[ ! -t 0 ]]; then
+        echo "Interactive new requires a terminal; use --detach for automation" >&2
+        exit 2
+    fi
+
+    if [[ -d "$requested" ]]; then
+        source_dir=$(realpath "$requested")
+    elif [[ -d "$workspaces/$requested" ]]; then
+        source_dir=$(realpath "$workspaces/$requested")
+    else
+        echo "Project directory not found: $requested" >&2
+        exit 1
+    fi
+
+    project=$(basename "$source_dir")
+    if [[ "$worktree_mode" == no && -n "$base_spec" ]]; then
+        echo "--base applies only when a new Git worktree is created" >&2
+        exit 2
+    fi
+    if (( ${#title_parts[@]} )); then
+        title=${title_parts[*]}
+    else
+        title=$project
+    fi
+
+    exec 9>"$state_dir/.lock"
+    flock -x 9
+    # A parallel resume of this conversation may have finished while we waited.
+    refuse_resume_if_active "$resume_uuid"
+
+    id="s-$(date +%Y%m%d-%H%M%S)-$(od -An -N2 -tx1 /dev/urandom | tr -d ' \n')"
+    workdir="$source_dir"
+    branch=""
+    mode="same-dir"
+
+    if [[ "$worktree_mode" != no ]] && git -C "$source_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+        && git -C "$source_dir" rev-parse --verify HEAD >/dev/null 2>&1; then
+        current_sha=$(git -C "$source_dir" rev-parse HEAD)
+        default_ref=$(git -C "$source_dir" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)
+        default_sha=""
+        [[ -z "$default_ref" ]] || default_sha=$(git -C "$source_dir" rev-parse "$default_ref^{commit}" 2>/dev/null || true)
+        case "$base_spec" in
+            current) base_ref=$current_sha ;;
+            default)
+                [[ -n "$default_ref" && -n "$default_sha" ]] || {
+                    echo "origin/HEAD is absent or unresolved; choose --base current or an exact REF" >&2
+                    exit 2
+                }
+                base_ref=$default_ref
+                ;;
+            "")
+                [[ -n "$default_ref" && -n "$default_sha" ]] || {
+                    echo "origin/HEAD is absent or unresolved; choose --base current or an exact REF" >&2
+                    exit 2
+                }
+                if [[ "$current_sha" != "$default_sha" ]]; then
+                    read -r behind ahead < <(git -C "$source_dir" rev-list --left-right --count "$default_ref...HEAD")
+                    fetch_age="unknown"
+                    common_git_dir=$(git -C "$source_dir" rev-parse --path-format=absolute --git-common-dir)
+                    if [[ -f "$common_git_dir/FETCH_HEAD" ]]; then
+                        fetch_age=$(( $(date +%s) - $(stat -c %Y "$common_git_dir/FETCH_HEAD" 2>/dev/null || echo 0) ))
+                    fi
+                    echo "Current HEAD differs from $default_ref: behind=$behind ahead=$ahead fetch_age_sec=$fetch_age" >&2
+                    echo "Choose explicitly: --base current or --base default" >&2
+                    exit 2
+                fi
+                base_ref=$default_ref
+                ;;
+            *)
+                base_ref=$base_spec
+                git -C "$source_dir" rev-parse --verify --end-of-options "$base_ref^{commit}" >/dev/null 2>&1 || {
+                    echo "Cannot resolve --base ref: $base_ref" >&2
+                    exit 2
+                }
+                ;;
+        esac
+        base_sha=$(git -C "$source_dir" rev-parse --verify --end-of-options "$base_ref^{commit}")
+        dirty_count=$(git -C "$source_dir" status --porcelain | wc -l | tr -d ' ')
+        echo "Worktree base: $base_ref ($base_sha); source HEAD: $current_sha; uncommitted files not carried: $dirty_count" >&2
+        workdir="$worktrees/$project/$id"
+        branch="starling/$id"
+        mkdir -p "$(dirname "$workdir")"
+        git -C "$source_dir" worktree add -b "$branch" "$workdir" "$base_sha"
+        mode="worktree"
+    elif [[ "$worktree_mode" == yes ]]; then
+        echo "Cannot create a worktree: project is not a git repository with a commit" >&2
+        exit 1
+    fi
+
+    rollback_new_worktree() {
+        [[ "$mode" == worktree ]] || return 0
+        git -C "$source_dir" worktree remove --force "$workdir" >/dev/null 2>&1 || true
+        git -C "$source_dir" branch -D "$branch" >/dev/null 2>&1 || true
+    }
+
+    local client_session
+    client_session=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+    jq -n \
+        --arg clientSession "$client_session" \
+        --arg id "$id" \
+        --arg title "$title" \
+        --arg project "$project" \
+        --arg source "$source_dir" \
+        --arg workdir "$workdir" \
+        --arg branch "$branch" \
+        --arg baseRef "${base_ref:-}" \
+        --arg baseSha "${base_sha:-}" \
+        --arg sourceHeadSha "${current_sha:-}" \
+        --arg mode "$mode" \
+        --arg created "$(date -Is)" \
+        '{id:$id,title:$title,project:$project,source:$source,workdir:$workdir,branch:$branch,baseRef:$baseRef,baseSha:$baseSha,sourceHeadSha:$sourceHeadSha,mode:$mode,created:$created,client_session:$clientSession}' \
+        >"$state_dir/$id.json"
+
+    # Memory is intentionally limited only by the parent starling.slice. This lets
+    # one or two busy sessions use the whole protected Claude pool instead of
+    # throttling each session independently.
+    local extra_env=()
+    if [[ -n "${host_client_variable:-}" ]]; then
+        extra_env+=(--setenv="$host_client_variable=$client_session")
+    fi
+    if ! systemd-run --user \
+        --unit="starling-$id" \
+        --slice=starling.slice \
+        --collect \
+        --description="Claude CLI: $title" \
+        --property=Type=simple \
+        --property=KillMode=control-group \
+        --property=OOMPolicy=stop \
+        --property=CPUWeight=100 \
+        --property=IOWeight=100 \
+        --property=TasksMax=512 \
+        --setenv="STARLING_STATE_DIR=$state_root" \
+        --setenv="STARLING_CLAUDE_BIN=${STARLING_CLAUDE_BIN:-$HOME/.local/bin/claude}" \
+        ${extra_env[@]+"${extra_env[@]}"} \
+        "$runner" "$id" "$workdir" "${session_claude_args[@]}"; then
+        rm -f "$state_dir/$id.json"
+        rollback_new_worktree
+        exit 1
+    fi
+
+    for _ in {1..60}; do
+        tmux -S "$(socket_path "$id")" has-session -t main >/dev/null 2>&1 && break
+        sleep 0.25
+    done
+    if ! tmux -S "$(socket_path "$id")" has-session -t main >/dev/null 2>&1; then
+        echo "Session failed to create: $id" >&2
+        systemctl --user status "starling-${id}.service" --no-pager -n 30 >&2 || true
+        systemctl --user stop "starling-${id}.service" >/dev/null 2>&1 || true
+        rm -f "$state_dir/$id.json" "$(socket_path "$id")"
+        rollback_new_worktree
+        exit 1
+    fi
+
+    # Keep the lock until a second resume of this conversation can see this one.
+    # A choice in Claude's picker happens only after attach and is not checked here.
+    if [[ -n "$resume_uuid" ]]; then
+        wait_for_resumed_conversation "$id" "$resume_uuid"
+    fi
+    flock -u 9
+    if (( json )); then
+        session_json "$id"
+    else
+        echo "Started: $title [$id]"
+    fi
+    if (( detach )); then
+        return
+    fi
+    record_attach_owner "$id"
+    exec tmux -S "$(socket_path "$id")" attach -d -t main
+}
+
+# Живые окна этой же мастерской. Печатает их id, по одному в строке.
+live_sessions_for_dir() {
+    local want=${1:?directory is required} id meta w
+    for id in $(active_ids); do
+        meta="$state_dir/$id.json"
+        [[ -r "$meta" ]] || continue
+        w=$(jq -r '.workdir // .dir // empty' "$meta" 2>/dev/null || true)
+        [[ "$w" == "$want" ]] || continue
+        printf '%s\n' "$id"
+    done
+}
+
+# Просьба выбрать беседу: список сессий Клода, продолжение последней или
+# конкретный UUID. Такую команду нельзя подменять входом в готовое окно —
+# человек уже сказал, что хочет выбирать сам.
+wants_session_choice() {
+    local a
+    for a in "$@"; do
+        case "$a" in
+            resume|continue|-r|-c|--resume|--resume=*|--continue|--continue=*)
+                return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# Отдельными функциями — чтобы стенд мог их подменить.
+interactive_human() { [[ -t 0 && -t 1 ]]; }
+
+cmd_run() {
+    # Preserve Claude's familiar CLI: the current directory is the workspace,
+    # and every Claude argument (--resume UUID, --model, etc.) is forwarded.
+    # The generated title is only an internal label for later `starling attach`.
+    local force_new=0 a existing="" id
+    local -a args=() live=() busy=()
+    for a in "$@"; do
+        case "$a" in
+            --new|--force-new) force_new=1 ;;
+            *) args+=("$a") ;;
+        esac
+    done
+
+    # Голый `claude` раньше каждый раз заводил ЕЩЁ ОДНО окно: список сессий рос,
+    # а вернуться к своей работе было нечем. Поэтому окно этой же мастерской
+    # переиспользуем — но только ПУСТУЮЩЕЕ. В занятом сидит живая работа, и
+    # отнимать её нельзя: за этим приходили с жалобой 04.09. Своё же
+    # осиротевшее подключение вернуть можно, его опознаёт кличка окна.
+    #
+    # И ни при каких условиях сюда не попадает `claude --resume`/`--continue`:
+    # там человек идёт к списку бесед и ждёт выбора, а не готового окна.
+    if (( ! force_new )) \
+        && ! wants_session_choice "${args[@]-}" \
+        && [[ "${STARLING_ALLOW_SECOND:-0}" != "1" ]] \
+        && interactive_human
+    then
+        mapfile -t live < <(live_sessions_for_dir "$PWD")
+        for id in "${live[@]-}"; do
+            [[ -n "$id" ]] || continue
+            if session_taken_by_other "$id"; then
+                busy+=("$id")
+            else
+                existing=$id
+                break
+            fi
+        done
+    fi
+    if [[ -n "$existing" ]]; then
+        printf 'В мастерской %s пустует окно «%s» — вхожу в него.\n' \
+            "$(basename "$PWD")" "$(session_title_for_id "$existing")" >&2
+        printf 'Нужно именно новое окно: claude --new\n' >&2
+        cmd_attach "$existing"
+        return
+    fi
+    if (( ${#busy[@]} )); then
+        printf 'Окно «%s» в этой мастерской занято — открываю новое рядом.\n' \
+            "$(session_title_for_id "${busy[0]}")" >&2
+    fi
+
+    # Возобновление возвращает беседу как есть. Обычно этого достаточно; лишь
+    # если сессию когда-то сжимали, часть после сжатия живёт в расшифровке, а
+    # не в памяти. Не пугаем «потерей» — просто называем спасательный ход на
+    # случай, если недавней работы не хватает.
+    if [[ -x "$HOME/.local/bin/starling-recap" ]] && wants_session_choice "${args[@]-}"; then
+        printf 'Если после возобновления не хватает недавней работы — она в расшифровке: starling recap %s\n' \
+            "$(basename "$PWD")" >&2
+    fi
+
+    session_claude_args=("${args[@]}")
+    cmd_new --same-dir "$PWD" "$(basename "$PWD") · $(date '+%d.%m %H:%M')"
+}
+
+# Запомнить, куда подключились и кто держит сессию. Список файлов может
+# содержать повторы (когда метки окна или машины нет) — mv это переживает.
+record_attach_owner() {
+    local id=$1 f tmp
+    for f in "$last_attach_file" "$machine_attach_file" "$global_attach_file"; do
+        tmp=$(mktemp "$(dirname "$f")/.attach.XXXXXX")
+        printf '%s\n' "$id" >"$tmp"
+        chmod 600 "$tmp"
+        mv "$tmp" "$f"
+    done
+    if [[ -n "$starling_client" ]]; then
+        tmp=$(mktemp "$owner_dir/.owner.XXXXXX")
+        printf '%s\n' "$starling_client" >"$tmp"
+        chmod 600 "$tmp"
+        mv "$tmp" "$owner_dir/$id"
+    else
+        rm -f "$owner_dir/$id"
+    fi
+}
+
+# Кто сейчас держит сессию. Кличка окна пишется при подключении;
+# отсутствие файла означает «держит кто-то неизвестный» — например старое окно,
+# запущенное до этой правки.
+session_has_client() {
+    local socket
+    socket=$(socket_path "$1")
+    [[ -n "$(tmux -S "$socket" list-clients -F '#{client_name}' 2>/dev/null || true)" ]]
+}
+
+session_owner() {
+    local f="$owner_dir/$1"
+    [[ -r "$f" ]] || return 0
+    tr -d '\n' <"$f" || true
+}
+
+# Занята ли сессия так, что забирать её нельзя без решения человека.
+# Своё же осиротевшее подключение (mosh, переживший гибель окна) вернуть
+# можно — оно опознаётся по кличке. Пустая кличка означает «опознать нечем»,
+# и тогда мы считаем клиента чужим: осторожность важнее удобства.
+session_taken_by_other() {
+    session_has_client "$1" || return 1
+    [[ -n "$starling_client" ]] || return 0
+    [[ "$(session_owner "$1")" != "$starling_client" ]]
+}
+
+choose_id() {
+    local -a ids=()
+    local id meta title answer busy
+    while IFS= read -r id; do
+        [[ -n "$id" ]] && ids+=("$id")
+    done < <(active_ids)
+
+    if (( ${#ids[@]} == 0 )); then
+        echo "No active Claude sessions. Use: starling new <project> <title>" >&2
+        exit 1
+    fi
+    if (( ${#ids[@]} == 1 )); then
+        printf '%s\n' "${ids[0]}"
+        return
+    fi
+
+    # Метка о том, что вопрос человеку был задан на самом деле. Вычислять это
+    # потом по числу сессий нельзя: между вызовами их число меняется.
+    [[ -z "${pick_marker-}" ]] || printf '1\n' >"$pick_marker"
+    echo "Active Claude sessions:" >&2
+    local i=1
+    for id in "${ids[@]}"; do
+        meta="$state_dir/$id.json"
+        title=$(session_title_for_id "$id")
+        if session_taken_by_other "$id"; then busy=" — занята другим окном"; else busy=""; fi
+        printf '  %d) %s [%s]%s\n' "$i" "$title" "$id" "$busy" >&2
+        ((i++))
+    done
+    read -r -p "Select session: " answer
+    [[ "$answer" =~ ^[0-9]+$ ]] || { echo "Invalid selection" >&2; exit 1; }
+    (( answer >= 1 && answer <= ${#ids[@]} )) || { echo "Invalid selection" >&2; exit 1; }
+    printf '%s\n' "${ids[answer-1]}"
+}
+
+cmd_attach() {
+    local id tmp socket old_client deliberate=0 pick_marker mode=manual
+
+    # Три способа позвать подключение:
+    #   --reconnect — попытка цикла после обрыва. Решением человека не
+    #                 считается никогда, поэтому чужую сессию не отбирает.
+    #   --last      — «верни меня туда же», набрано рукой.
+    #   имя/пусто   — обычный ручной вызов.
+    case "${1-}" in
+        --reconnect) mode=auto; shift ;;
+        --last) mode=last; shift ;;
+    esac
+
+    # Отметки прошлых вызовов, брошенные при аварийном выходе, не копим.
+    find "$owner_dir" -maxdepth 1 -name '.pick.*' -mmin +60 -delete 2>/dev/null || true
+    pick_marker=$(mktemp "$owner_dir/.pick.XXXXXX")
+    id=""
+    if [[ "$mode" != manual ]] || [[ "${STARLING_REATTACH:-0}" == "1" && $# -eq 0 ]]; then
+        # Память трёхслойная: это окно, эта машина, вообще последняя.
+        for tmp in "$last_attach_file" "$machine_attach_file" "$global_attach_file"; do
+            [[ -r "$tmp" ]] || continue
+            id=$(<"$tmp")
+            if valid_session_id "$id" && systemctl --user is-active --quiet "starling-${id}.service"; then
+                break
+            fi
+            id=""
+        done
+        if [[ "$mode" == last ]]; then
+            deliberate=1
+        fi
+    fi
+    if [[ -z "$id" ]] && (( $# )); then
+        id=$(resolve_id "$*")
+        if [[ "$mode" != auto ]]; then
+            deliberate=1
+        fi
+    fi
+    if [[ -z "$id" ]]; then
+        id=$(choose_id)
+    fi
+    valid_session_id "$id" || { echo "Invalid session id: $id" >&2; rm -f "$pick_marker"; exit 1; }
+    if [[ -s "$pick_marker" ]]; then
+        deliberate=1
+    fi
+
+    # Занятую сессию не забираем сами: предлагаем выбрать другую. Ответ на
+    # список — уже решение человека, и тогда увод разрешён.
+    if (( ! deliberate )) && session_taken_by_other "$id"; then
+        printf 'Сессия %s открыта в другом окне — сама себе её не забираю.\n' \
+            "$(session_title_for_id "$id")" >&2
+        id=$(choose_id)
+        valid_session_id "$id" || { echo "Invalid session id: $id" >&2; rm -f "$pick_marker"; exit 1; }
+        if [[ -s "$pick_marker" ]]; then
+            deliberate=1
+        fi
+    fi
+    rm -f "$pick_marker"
+    if (( ! deliberate )) && session_taken_by_other "$id"; then
+        if [[ "$mode" == manual && -t 0 ]]; then
+            local confirm
+            read -r -p 'Перенести сессию в это окно, отключив прежнее подключение? [y/N] ' confirm || return 1
+            case "$confirm" in
+                y|Y|yes|да|Да) deliberate=1 ;;
+                *) return 0 ;;
+            esac
+        else
+            printf 'Сессия занята другим подключением. Для явного возврата используй attach --last.\n' >&2
+            return 75
+        fi
+    fi
+
+    systemctl --user is-active --quiet "starling-${id}.service" || { echo "Session is not active: $id" >&2; exit 1; }
+
+    # Между решением и отцеплением сессию могли занять руками. Для
+    # неосознанного подключения это повод отступить, а не выбить человека.
+    if (( ! deliberate )) && session_taken_by_other "$id"; then
+        printf 'Сессию только что заняли — отступаю.\n' >&2
+        exit 0
+    fi
+    if (( deliberate )) && session_taken_by_other "$id"; then
+        printf 'Забираю сессию у другого окна.\n' >&2
+    fi
+
+    record_attach_owner "$id"
+    socket=$(socket_path "$id")
+    while IFS= read -r old_client; do
+        [[ -n "$old_client" ]] || continue
+        tmux -S "$socket" detach-client -t "$old_client" 2>/dev/null || true
+    done < <(tmux -S "$socket" list-clients -F '#{client_name}' 2>/dev/null || true)
+    exec tmux -S "$socket" attach -t main
+}
+
+cmd_peek() {
+    local id
+    id=$(resolve_id "$*")
+    require_live_tmux "$id"
+    tmux -S "$(socket_path "$id")" capture-pane -p -t main -S -40
+}
+
+cmd_rename() {
+    local needle=${1:?session id or title is required}
+    shift
+    local title=${*:?new title is required}
+    local id meta tmp
+    python3 -c '
+import re,sys,unicodedata
+s=sys.argv[1]
+bad=any(ord(c)<32 or ord(c)==127 or unicodedata.bidirectional(c) in {"LRE","RLE","LRO","RLO","PDF","LRI","RLI","FSI","PDI"} for c in s)
+secret=re.search(r"(?:token|password|secret|api[_-]?key|authorization)\\s*[:=]|(?:sk-ant-|xai-|github_pat_|gh[pousr]_)",s,re.I)
+raise SystemExit(0 if s.strip() and len(s.encode())<=120 and not bad and not secret else 1)
+' "$title" || { echo "Refusing unsafe display title" >&2; return 65; }
+    id=$(resolve_id "$needle")
+    meta="$state_dir/$id.json"
+    tmp="$meta.tmp.$$"
+    exec 9>"$state_dir/.lock"
+    flock -x 9
+    # `.title` is the immutable session identity. Rename only the
+    # owner-facing metadata so reclaim/cancel/cleanup keep exact binding.
+    jq --arg title "$title" '.displayTitle = $title' "$meta" >"$tmp"
+    mv "$tmp" "$meta"
+    flock -u 9
+    echo "Renamed: $id -> $title"
+}
+
+cmd_stop() {
+    local id
+    id=$(resolve_id "$*")
+    systemctl --user stop "starling-${id}.service"
+    echo "Stopped: $id"
+}
+
+cmd_status() {
+    local uid
+    uid=$(id -u)
+    echo "Claude UID cgroup:"
+    systemctl show "user-${uid}.slice" \
+        -p MemoryCurrent -p MemoryPeak -p MemoryHigh -p MemoryMax -p MemorySwapCurrent -p MemorySwapMax \
+        -p CPUUsageNSec -p CPUQuotaPerSecUSec -p TasksCurrent -p TasksMax
+    echo
+    free -h
+    df -h "$HOME"
+    echo
+    cmd_list
+}
+
+cmd_doctor() {
+    local failures=0 id socket claude status updated now_ms age_ms memory clients
+    now_ms=$(( $(date +%s) * 1000 ))
+
+    echo "${host_doctor_title:-Claude session doctor:}"
+    while IFS= read -r id; do
+        [[ -n "$id" ]] || continue
+        socket=$(socket_path "$id")
+        memory=$(systemctl --user show "starling-${id}.service" -p MemoryCurrent --value 2>/dev/null || echo 0)
+        if [[ ! -S "$socket" ]] || ! tmux -S "$socket" has-session -t main >/dev/null 2>&1; then
+            echo "  FAIL $id: unit active, but tmux socket/session is unavailable"
+            failures=$((failures + 1))
+            continue
+        fi
+        clients=$(tmux -S "$socket" list-clients -F '#{client_name}' 2>/dev/null | wc -l)
+        claude=$(claude_info_for_id "$id")
+        status=$(jq -r '.status // "registry-pending"' <<<"$claude")
+        updated=$(jq -r '.updatedAt // 0' <<<"$claude")
+        printf '  OK   %-24s %4s RAM, clients=%s, registry=%s' "$id" "$(human_mib "$memory")" "$clients" "$status"
+        if [[ "$status" == busy && "$updated" =~ ^[0-9]+$ && "$updated" -gt 0 ]]; then
+            age_ms=$((now_ms - updated))
+            if (( age_ms > 300000 )); then
+                printf ' (STALE %dm)' "$((age_ms / 60000))"
+            fi
+        fi
+        printf '\n'
+    done < <(active_ids)
+
+    echo "Memory pressure:"
+    sed 's/^/  /' /proc/pressure/memory
+    echo "Capacity:"
+    free -h | sed 's/^/  /'
+    df -h "$HOME" | sed 's/^/  /'
+    return "$failures"
+}
+
+cmd_bot() {
+    local action=${1:-on}
+    local unit=starling-telegram.service
+    case "$action" in
+        on|start)
+            [[ -s "$HOME/.config/starling-telegram/env" ]] || {
+                echo "Telegram bot is not configured." >&2
+                return 1
+            }
+            systemctl --user enable --now "$unit" >/dev/null
+            if systemctl --user is-active --quiet "$unit"; then
+                local bot_username
+                bot_username=$(sed -n 's/^TELEGRAM_BOT_USERNAME=//p' "$HOME/.config/starling-telegram/env" | tail -n 1)
+                if [[ "$bot_username" =~ ^[A-Za-z0-9_]+$ ]]; then
+                    echo "Бот включён. Открой: https://t.me/${bot_username}"
+                else
+                    echo "Бот включён."
+                fi
+            else
+                echo "Бот не запустился. Выполни: starling bot status" >&2
+                return 1
+            fi
+            ;;
+        off|stop)
+            systemctl --user stop "$unit"
+            echo "Бот выключен. Claude продолжает работать."
+            ;;
+        status)
+            local state hooks
+            state=$(systemctl --user is-active "$unit" 2>/dev/null || true)
+            [[ -n "$state" ]] || state=unknown
+            if [[ -e "$HOME/.local/share/starling-telegram/enabled" ]]; then
+                hooks=enabled
+            else
+                hooks=disabled
+            fi
+            echo "Бот: $state; управление Claude: $hooks"
+            ;;
+        *)
+            echo "Использование: starling bot [on|off|status]" >&2
+            return 2
+            ;;
+    esac
+}
+
+if [[ ${STARLING_SOURCE_ONLY:-0} == 1 ]]; then
+    # Test hook: STARLING_SOURCE_ONLY is meaningful only when this file is sourced.
+    return 0
+fi
+
+cmd=${1:-shell}
+(( $# )) && shift || true
+case "$cmd" in
+    run) cmd_run "$@" ;;
+    new) cmd_new "$@" ;;
+    list) cmd_list "$@" ;;
+    prune) cmd_prune ;;
+    inspect) cmd_inspect "$@" ;;
+    classify-tui) cmd_classify_tui "$@" ;;
+    send)
+        if [[ ${STARLING_SEND_WORKER:-0} == 1 ]]; then cmd_send "$@"; else supervise_send "$@"; fi ;;
+    send-recover) cmd_send_recover "$@" ;;
+    auto-mode-not-now) cmd_auto_mode_not_now "$@" ;;
+    resume-choice) cmd_resume_choice "$@" ;;
+    focus-composer) cmd_focus_composer "$@" ;;
+    model-switch-choice) cmd_model_switch_choice "$@" ;;
+    control-send) cmd_control_send "$@" ;;
+    control-recover) cmd_control_recover "$@" ;;
+    question-popup) cmd_question_popup "$@" ;;
+    key) cmd_key "$@" ;;
+    interrupt) cmd_interrupt "$@" ;;
+    capture) cmd_capture "$@" ;;
+    attach) cmd_attach "$@" ;;
+    rename) cmd_rename "$@" ;;
+    peek) cmd_peek "$@" ;;
+    stop) cmd_stop "$@" ;;
+    status) cmd_status ;;
+    doctor) cmd_doctor ;;
+    bot) cmd_bot "$@" ;;
+    shell)
+        cd "$workspaces"
+        exec "${SHELL:-/bin/bash}" -l
+        ;;
+    help|-h|--help) usage ;;
+    *)
+        if declare -F host_command >/dev/null; then
+            host_command "$cmd" "$@"
+        else
+            echo "Unknown command: $cmd" >&2
+            usage >&2
+            exit 2
+        fi ;;
+esac

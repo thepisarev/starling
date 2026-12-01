@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Stage one explicitly requested Claude file for the private Telegram bridge."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import uuid
+from pathlib import Path
+from contextlib import contextmanager
+
+
+SESSION_RE = re.compile(r"starling-(s-[A-Za-z0-9._-]+)\.service")
+
+
+@contextmanager
+def outbox_sequence(outbox_dir: Path, session_id: str):
+    """Reserve a sequence while holding the publication lock for this session.
+
+    Producers publish the pending JSON before leaving this context. The
+    standalone starling-telegram-send uses the same lock/counter protocol.
+    """
+    sequences = outbox_dir / "sequences"
+    sequences.mkdir(parents=True, exist_ok=True, mode=0o700)
+    key = hashlib.sha256(session_id.encode()).hexdigest()
+    with (sequences / f"{key}.sequence").open("a+", encoding="ascii") as counter:
+        os.chmod(counter.name, 0o600)
+        fcntl.flock(counter, fcntl.LOCK_EX)
+        counter.seek(0)
+        previous = counter.read().strip()
+        sequence = max(int(previous or "0") + 1, time.time_ns())
+        counter.seek(0)
+        counter.truncate()
+        counter.write(str(sequence))
+        counter.flush()
+        os.fsync(counter.fileno())
+        yield sequence
+
+
+def session_id() -> str:
+    configured = os.environ.get("STARLING_SESSION_ID", "").strip()
+    if re.fullmatch(r"s-[A-Za-z0-9._-]+", configured):
+        return configured
+    try:
+        match = SESSION_RE.search(Path("/proc/self/cgroup").read_text())
+    except OSError:
+        match = None
+    if match:
+        return match.group(1)
+    raise SystemExit("starling-telegram-send must run inside a starling Claude session")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Send a Claude-created file to Telegram")
+    parser.add_argument("path")
+    parser.add_argument("--caption", default="")
+    args = parser.parse_args()
+
+    sid = session_id()
+    home = Path.home()
+    state_meta = home / ".local/state/starling/sessions" / f"{sid}.json"
+    try:
+        meta = json.loads(state_meta.read_text(encoding="utf-8"))
+        workdir = Path(str(meta["workdir"])).resolve()
+    except (OSError, KeyError, ValueError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"cannot read starling session metadata: {exc}")
+
+    source = Path(args.path).expanduser()
+    source = (Path.cwd() / source).resolve() if not source.is_absolute() else source.resolve()
+    data_dir = Path(
+        os.environ.get("STARLING_TELEGRAM_DATA_DIR", home / ".local/share/starling-telegram")
+    ).expanduser().resolve()
+    inbox = (data_dir / "inbox/attachments" / sid).resolve()
+    if not source.is_file() or not (
+        source.is_relative_to(workdir) or source.is_relative_to(inbox)
+    ):
+        raise SystemExit("refusing: file must be inside this session workspace or inbox")
+
+    max_bytes = int(os.environ.get("MAX_ATTACHMENT_BYTES", str(20 * 1024 * 1024)))
+    if source.stat().st_size > max_bytes:
+        raise SystemExit(f"refusing: file exceeds {max_bytes} bytes")
+
+    outbox = data_dir / "outbox"
+    pending = outbox / "pending"
+    files = outbox / "files"
+    pending.mkdir(parents=True, exist_ok=True, mode=0o700)
+    files.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Copy before reserving the sequence. Publication stays under the same
+    # per-session lock as the bridge's native SendUserFile producer.
+    staged_tmp = files / f".{uuid.uuid4().hex}.tmp"
+    temporary = None
+    try:
+        shutil.copyfile(source, staged_tmp)
+        staged_tmp.chmod(0o600)
+        with outbox_sequence(outbox, sid) as sequence:
+            event_id = f"{sid}-{sequence:020d}"
+            # Keep the staging basename bounded independently of UTF-8 source
+            # names (and session-id length); Telegram uses filename metadata.
+            staged = files / hashlib.sha256(event_id.encode()).hexdigest()
+            os.replace(staged_tmp, staged)
+            payload = {
+                "id": event_id,
+                "session_id": sid,
+                "sequence": sequence,
+                "path": str(staged),
+                "filename": source.name,
+                "caption": args.caption or source.name,
+                "created_at": time.time(),
+            }
+            temporary = pending / f".{event_id}.tmp"
+            temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            temporary.chmod(0o600)
+            os.replace(temporary, pending / f"{event_id}.json")
+    finally:
+        staged_tmp.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    print(f"Queued for Telegram: {source.name}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

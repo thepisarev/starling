@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Safe interactive tmux UI for a blocking Claude AskUserQuestion hook."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import select
+import sys
+import time
+from pathlib import Path
+
+from starling.events import EVENT_ID_RE, write_decision
+
+
+def read_line_until(deadline: float, decision_path: Path) -> str | None:
+    while time.time() < deadline:
+        if decision_path.exists():
+            return None
+        ready, _, _ = select.select(
+            [sys.stdin], [], [], max(0, min(0.5, deadline - time.time()))
+        )
+        if ready:
+            line = sys.stdin.readline()
+            return line.rstrip("\r\n") if line else None
+    return None
+
+
+def load_payload(path: Path, event_id: str) -> dict[str, object]:
+    if path.stat().st_size > 256 * 1024 or path.is_symlink():
+        raise ValueError("unsafe question payload")
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict) or value.get("event_id") != event_id:
+        raise ValueError("question payload identity mismatch")
+    questions = value.get("questions")
+    if not isinstance(questions, list) or not 1 <= len(questions) <= 4:
+        raise ValueError("invalid questions")
+    return value
+
+
+def answer_one(question: dict[str, object], deadline: float, decision: Path) -> str | None:
+    header = str(question.get("header") or "Вопрос")[:200]
+    text = str(question.get("question") or "Claude просит ответ")[:4000]
+    options = [
+        option
+        for option in (question.get("options") or [])[:8]
+        if isinstance(option, dict) and str(option.get("label") or "").strip()
+    ] if isinstance(question.get("options") or [], list) else []
+    print(f"\n=== {header} ===\n{text}\n", flush=True)
+    labels: list[str] = []
+    for index, option in enumerate(options, 1):
+        label = str(option.get("label") or "").strip()[:500]
+        labels.append(label)
+        description = str(option.get("description") or "").strip()[:1000]
+        print(f"  {index}. {label}" + (f" — {description}" if description else ""))
+    if question.get("multiSelect"):
+        print("\nНесколько вариантов: номера через запятую. Можно ввести свой текст.")
+    elif labels:
+        print("\nВведи номер варианта или свой текст.")
+    else:
+        print("\nВведи ответ текстом.")
+    print("c = отменить весь вопрос", flush=True)
+    while True:
+        raw = read_line_until(deadline, decision)
+        if raw is None:
+            return None
+        raw = raw.strip()
+        if raw.lower() in {"c", "cancel", "отмена"}:
+            raise KeyboardInterrupt
+        if not raw:
+            print("Пустой ответ не принят.", flush=True)
+            continue
+        if question.get("multiSelect") and labels:
+            pieces = [piece.strip() for piece in raw.split(",") if piece.strip()]
+            selected: list[str] = []
+            valid = True
+            for piece in pieces:
+                if piece.isdigit() and 1 <= int(piece) <= len(labels):
+                    selected.append(labels[int(piece) - 1])
+                else:
+                    valid = False
+                    break
+            if valid and selected:
+                return ", ".join(dict.fromkeys(selected))
+        if raw.isdigit() and labels and 1 <= int(raw) <= len(labels):
+            return labels[int(raw) - 1]
+        return raw[:4000]
+
+
+def main() -> int:
+    if len(sys.argv) != 2 or not EVENT_ID_RE.fullmatch(sys.argv[1]):
+        print("Некорректный event ID", file=sys.stderr)
+        return 2
+    event_id = sys.argv[1]
+    data_dir = Path(
+        os.environ.get(
+            "STARLING_TELEGRAM_DATA_DIR", str(Path.home() / ".local/share/starling-telegram")
+        )
+    ).expanduser().resolve()
+    question = data_dir / "questions" / f"{event_id}.json"
+    decision = data_dir / "decisions" / f"{event_id}.json"
+    marker = data_dir / "popups" / f"{event_id}.lock"
+    try:
+        payload = load_payload(question, event_id)
+        deadline = float(payload.get("expires_at") or 0)
+        if deadline <= time.time():
+            write_decision(data_dir / "decisions", event_id, "deny")
+            print("Время ответа истекло.")
+            return 1
+        if decision.exists():
+            print("На вопрос уже ответили в Telegram.")
+            return 0
+        answers = payload.get("answers") or {}
+        if not isinstance(answers, dict):
+            answers = {}
+        questions = payload["questions"]
+        assert isinstance(questions, list)
+        try:
+            index = int(payload.get("index") or 0)
+            if not 0 <= index <= len(questions):
+                raise ValueError("invalid question index")
+            for question_index, item in enumerate(questions[index:], index):
+                if not isinstance(item, dict):
+                    raise ValueError("invalid question item")
+                key = str(item.get("question") or f"question-{question_index + 1}")
+                if key in answers:
+                    continue
+                answer = answer_one(item, deadline, decision)
+                if answer is None:
+                    print("На вопрос уже ответили в Telegram или время истекло.")
+                    return 0
+                answers[key] = answer
+        except KeyboardInterrupt:
+            won = write_decision(data_dir / "decisions", event_id, "deny")
+            print("Вопрос отменён." if won else "На вопрос уже ответили в Telegram.")
+            return 0
+        won = write_decision(
+            data_dir / "decisions", event_id, "allow", content={"answers": answers}
+        )
+        print("Ответ передан Claude." if won else "На вопрос уже ответили в Telegram.")
+        return 0
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"Не удалось открыть вопрос: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        marker.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

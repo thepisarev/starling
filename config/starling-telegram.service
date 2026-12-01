@@ -1,0 +1,39 @@
+[Unit]
+Description=Telegram multiplexer for Claude Code sessions
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/starling-telegram/app
+EnvironmentFile=%h/.config/starling-telegram/env
+Environment=STARLING_TELEGRAM_DATA_DIR=%h/.local/share/starling-telegram
+ExecStart=%h/.local/share/starling-telegram/venv/bin/python -m starling
+ExecStopPost=/usr/bin/rm -f %h/.local/share/starling-telegram/enabled
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+UMask=0077
+
+MemoryLow=64M
+MemoryHigh=192M
+MemoryMax=512M
+MemorySwapMax=128M
+CPUQuota=100%
+TasksMax=64
+OOMPolicy=stop
+
+NoNewPrivileges=yes
+# Session scratchpad attachments live under the host /tmp/claude-UID tree.
+# Keep that tree readable; bridge temporary files use its private data directory.
+PrivateTmp=no
+Environment=TMPDIR=%h/.local/share/starling-telegram/tmp
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/state/starling %h/.local/share/starling-telegram %h/workspaces %h/worktrees
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=default.target

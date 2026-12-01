@@ -1,0 +1,161 @@
+"""A paste during /compact waits; a late hook row settles an uncertain send."""
+
+import asyncio
+import time
+import unittest
+from unittest.mock import Mock
+
+import test_attachment_queue as fixtures
+from starling.starling import StarlingError
+
+
+class LateAckAndCompactionTests(unittest.IsolatedAsyncioTestCase):
+    update = fixtures.AttachmentQueueTests.update
+    items = fixtures.AttachmentQueueTests.items
+
+    async def asyncSetUp(self):
+        await fixtures.AttachmentQueueTests.asyncSetUp(self)
+        self.bridge._schedule_attachment_queue = Mock()
+
+    async def asyncTearDown(self):
+        await self.bridge._stop_attachment_tasks()
+
+    async def text(self, number, text):
+        update = self.update(number)
+        update.effective_message.text = text
+        await self.bridge.text(update, self.application)
+
+    async def drain(self):
+        await self.bridge._process_attachment_queue(self.application, force=True)
+        await asyncio.gather(*self.bridge.receipt_tasks)
+
+    async def test_compaction_holds_the_queue_until_it_ends(self):
+        self.bridge.state.set_setting("compact_pending:s-one", str(time.time()))
+        await self.text(1, "во время компакции")
+        await self.drain()
+        self.assertFalse(self.starling.calls)
+        self.bridge.state.set_setting("compact_pending:s-one", "0")
+        await self.drain()
+        self.assertTrue(self.starling.calls)
+
+    async def test_a_stale_compaction_mark_does_not_hold_the_queue(self):
+        self.bridge.state.set_setting("compact_pending:s-one", str(time.time() - 700))
+        await self.text(1, "компакция давно")
+        await self.drain()
+        self.assertTrue(self.starling.calls)
+
+    async def test_failed_auto_compaction_releases_the_queue_once_claude_is_free(self):
+        # Auto compaction may return to idle without emitting PostCompact.
+        started = time.time() - 30
+        self.bridge.state.set_setting("compact_pending:s-one", str(started))
+        self.bridge.live_owners = {"s-one": {"claude": {"status": "busy",
+                                                        "statusUpdatedAt": (started + 1) * 1000}}}
+        await self.text(1, "пока компакция идёт")
+        await self.drain()
+        self.assertFalse(self.starling.calls)  # Claude is busy: it may still be compacting
+        self.bridge.live_owners["s-one"]["claude"] = {"status": "idle",
+                                                      "statusUpdatedAt": (started + 20) * 1000}
+        await self.drain()
+        self.assertTrue(self.starling.calls)
+        self.assertEqual(self.bridge.state.get_setting("compact_pending:s-one"), "0")
+
+    async def test_idle_status_from_before_the_compaction_does_not_release(self):
+        started = time.time() - 5
+        self.bridge.state.set_setting("compact_pending:s-one", str(started))
+        self.bridge.live_owners = {"s-one": {"claude": {"status": "idle",
+                                                        "statusUpdatedAt": (started - 60) * 1000}}}
+        await self.text(1, "компакция только началась")
+        await self.drain()
+        self.assertFalse(self.starling.calls)
+
+    async def test_late_hook_row_settles_uncertain_and_releases_the_queue(self):
+        await self.text(1, "альбом")
+
+        async def unproven(session_id, text, *, delivery_id=None):
+            self.starling.calls.append((session_id, text, delivery_id))
+            raise StarlingError("A previous exact delivery may have pasted without acceptance proof; refusing duplicate paste")
+
+        original = self.starling.send
+        self.starling.send = unproven
+        await self.drain()
+        self.starling.send = original
+        self.assertEqual(self.items()[0]["status"], "uncertain")
+        await self.text(2, "следующее")
+        await self.drain()
+        self.assertEqual(self.items()[1]["status"], "pending")  # behind the card
+        late = Mock(return_value=7)
+        self.bridge.starling.fast = Mock(adopt_late=late)
+        await self.drain()
+        late.assert_called()
+        self.assertEqual(self.items()[0]["status"], "delivered")
+        self.assertEqual(self.items()[1]["status"], "delivered")
+
+    async def test_no_late_row_keeps_the_card(self):
+        await self.text(1, "альбом")
+
+        async def unproven(session_id, text, *, delivery_id=None):
+            raise StarlingError("A previous exact delivery may have pasted without acceptance proof; refusing duplicate paste")
+
+        self.starling.send = unproven
+        await self.drain()
+        self.bridge.starling.fast = Mock(adopt_late=Mock(return_value=None))
+        await self.drain()
+        self.assertEqual(self.items()[0]["status"], "uncertain")
+
+    async def test_queued_send_shows_no_card_and_settles_without_new_messages(self):
+        # 26.11: the late hook row was never adopted, because nothing woke the
+        # session whose only row was uncertain. It must settle on its own.
+        from starling.delivery import QUEUED_REASON
+        await self.text(1, "фото")
+
+        async def queued(session_id, text, *, delivery_id=None):
+            raise StarlingError(QUEUED_REASON)
+
+        self.starling.send = queued
+        await self.drain()
+        self.assertEqual(self.items()[0]["status"], "uncertain")
+        from starling.delivery import delivery_signals
+        item = self.items()[0]
+        shown = delivery_signals(item["status"], "demo-project", item.get("last_error") or "")
+        self.assertFalse(shown.needs_card)
+        self.assertIn("в очереди Claude", shown.receipt_text)
+        self.assertIsNotNone(self.bridge.state.attachment_next_wake("s-one"))
+        self.bridge.starling.fast = Mock(adopt_late=Mock(return_value=9))
+        await self.bridge._process_attachment_queue(self.application, session_id="s-one", force=False)
+        self.assertEqual(self.items()[0]["status"], "delivered")
+
+    async def test_queued_send_turns_into_the_card_when_the_hook_never_comes(self):
+        from starling.delivery import QUEUED_REASON, delivery_signals
+        await self.text(1, "фото")
+
+        async def queued(session_id, text, *, delivery_id=None):
+            raise StarlingError(QUEUED_REASON)
+
+        self.starling.send = queued
+        await self.drain()
+        delivery = self.bridge.state.uncertain_session_deliveries("s-one")[0]
+        self.bridge.state._db.execute("UPDATE attachment_deliveries SET sent_at=? WHERE id=?",
+                                      (time.time() - 3600, delivery["id"]))
+        self.bridge.starling.fast = Mock(adopt_late=Mock(return_value=None))
+        # The session's own timer pass, as attachment_next_wake schedules it.
+        await self.bridge._process_attachment_queue(self.application, session_id="s-one", force=False)
+        item = self.items()[0]
+        self.assertEqual(item["status"], "uncertain")
+        self.assertTrue(delivery_signals(item["status"], "demo-project", item.get("last_error") or "").needs_card)
+        self.assertIsNone(self.bridge.state.attachment_next_wake("s-one"))
+
+    async def test_queued_send_offers_no_resend_and_is_found_after_a_restart(self):
+        # Astra 26.11: "Дослать заново" on a queued send would duplicate it, and
+        # a bridge restart loses the 5 s timer that waits for its hook row.
+        from starling.delivery import QUEUED_REASON
+        await self.text(1, "фото")
+
+        async def queued(session_id, text, *, delivery_id=None):
+            raise StarlingError(QUEUED_REASON)
+
+        self.starling.send = queued
+        await self.drain()
+        batch_id = self.items()[0]["batch_id"]
+        self.assertEqual(self.bridge.state.uncertain_attachment_deliveries(batch_id), [])
+        self.assertEqual(self.bridge.state.queued_attachment_sessions(), ["s-one"])
+        self.assertEqual(self.bridge.state.pending_attachment_sessions(), [])
