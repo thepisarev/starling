@@ -9,11 +9,11 @@
 
 Run many live Claude Code sessions from your phone — real CLI, voice, large files, no lost messages. Self-hosted.
 
-<img src="docs/assets/demo.gif" alt="Starling demo: many Claude Code sessions in one Telegram chat" width="720">
-
 [Quick start](#quick-start) · [Features](#features) · [How it compares](#how-it-compares) · [Security](#security) · [Русский](README.ru.md)
 
 </div>
+
+https://github.com/user-attachments/assets/c3989db8-db5b-400e-bf27-5ffff9d6bd96
 
 > **v0.9 — early release.** Used daily by its author for months, new to everyone else. If install fails, please [open an issue](../../issues) — it gets fixed fast.
 
