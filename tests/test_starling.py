@@ -1,5 +1,7 @@
 import asyncio
 import json
+import signal
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -75,6 +77,44 @@ class StarlingClientTests(unittest.IsolatedAsyncioTestCase):
             await self.client.send("s-one", "  ")
         with self.assertRaises(StarlingError):
             await self.client.send_control("s-one", "  ")
+
+    async def test_cancellation_during_spawn_kills_and_reaps_child(self) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        spawn = asyncio.create_subprocess_exec
+        process = None
+
+        async def delayed_spawn(*args, **kwargs):
+            nonlocal process
+            process = await spawn(*args, **kwargs)
+            started.set()
+            # Hold the process handle inside startup until cancellation arrives.
+            await release.wait()
+            return process
+
+        client = StarlingClient(Path(sys.executable))
+        with patch("asyncio.create_subprocess_exec", side_effect=delayed_spawn):
+            task = asyncio.create_task(client._run("-c", "import time; time.sleep(60)"))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+                await asyncio.sleep(0)
+                release.set()
+                done, _ = await asyncio.wait({task}, timeout=5)
+                self.assertIn(task, done)
+                with self.assertRaises(asyncio.CancelledError):
+                    task.result()
+                self.assertEqual(process.returncode, -signal.SIGKILL)
+            finally:
+                release.set()
+                if process is not None and process.returncode is None:
+                    process.kill()
+                    await process.communicate()
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     async def test_control_startup_recovery_and_targeted_recovery(self) -> None:
         await self.client.recover_control_sends()

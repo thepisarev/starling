@@ -8896,19 +8896,15 @@ class Bridge:
         if not socket:
             return None
         try:
-            process = await asyncio.create_subprocess_exec(
+            process = await StarlingClient._spawn_process(
                 "tmux", "-S", socket, *args, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+                stderr=asyncio.subprocess.DEVNULL)
         except OSError:
             return None
-        communication = asyncio.create_task(process.communicate())
         try:
-            output, _ = await asyncio.wait_for(asyncio.shield(communication), timeout=2)
-        except BaseException as exc:
-            await StarlingClient._kill_process_group(process, communication)
-            if isinstance(exc, asyncio.TimeoutError):
-                return None
-            raise
+            output, _ = await StarlingClient._communicate(process, timeout=2)
+        except asyncio.TimeoutError:
+            return None
         return output if process.returncode == 0 else None
 
     @classmethod

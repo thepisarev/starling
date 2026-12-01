@@ -12,6 +12,7 @@ from bridge_paths import bridge_script
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from telegram.error import BadRequest, Conflict, NetworkError, TelegramError
+from telegram.ext import ApplicationHandlerStop
 
 from starling.bot import Bridge, split_text
 from starling.config import Config
@@ -216,30 +217,36 @@ class CallbackHelperTests(unittest.IsolatedAsyncioTestCase):
 
 class GuardTests(unittest.IsolatedAsyncioTestCase):
     async def test_guard_atomically_rejects_duplicate_update(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            config = Config(
-                telegram_bot_token="test",
-                allowed_user_id=42,
-                starling_bin=Path("/bin/false"),
-                data_dir=Path(directory) / "data",
-                groq_api_key="test",
-                groq_base_url="https://example.invalid",
-                groq_model="test",
-                max_voice_seconds=1200,
-                max_voice_bytes=20 * 1024 * 1024,
-                poll_seconds=1,
-            )
-            bridge = Bridge(config)
-            update = SimpleNamespace(
-                update_id=123,
-                effective_user=SimpleNamespace(id=42),
-                effective_chat=SimpleNamespace(type="private"),
-            )
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        executable = Path(directory.name) / "starling"
+        executable.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        executable.chmod(0o700)
+        config = Config(
+            telegram_bot_token="test",
+            allowed_user_id=42,
+            starling_bin=executable,
+            data_dir=Path(directory.name) / "data",
+            groq_api_key="test",
+            groq_base_url="https://example.invalid",
+            groq_model="test",
+            max_voice_seconds=1200,
+            max_voice_bytes=20 * 1024 * 1024,
+            poll_seconds=1,
+        )
+        bridge = Bridge(config)
+        self.addCleanup(bridge.state.close)
+        self.addAsyncCleanup(bridge.message_ledger.run, bridge.message_ledger.close)
+        self.addAsyncCleanup(bridge.stop_background)
+        update = SimpleNamespace(
+            update_id=123,
+            effective_user=SimpleNamespace(id=42),
+            effective_chat=SimpleNamespace(type="private"),
+        )
+        await bridge.guard(update, None)
+        self.assertTrue(bridge.state.update_processed(123))
+        with self.assertRaises(ApplicationHandlerStop):
             await bridge.guard(update, None)
-            self.assertTrue(bridge.state.update_processed(123))
-            with self.assertRaises(Exception):
-                await bridge.guard(update, None)
-            bridge.state.close()
 
 
 class ControlResultTests(unittest.IsolatedAsyncioTestCase):

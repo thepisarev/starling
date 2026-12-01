@@ -115,9 +115,14 @@ class DeliveryRegressionTests(unittest.IsolatedAsyncioTestCase):
         client = StarlingClient(Path('/fake/starling'))
         self.starling.send = client.send
         process = SimpleNamespace(communicate=AsyncMock(side_effect=OSError('pipe broke after paste')))
-        with patch('starling.starling.asyncio.create_subprocess_exec', return_value=process) as spawn, \
+        recovery = SimpleNamespace(communicate=AsyncMock(return_value=(b'', b'')), returncode=0)
+        with patch('starling.starling.asyncio.create_subprocess_exec', side_effect=[process, recovery]) as spawn, \
                 patch.object(StarlingClient, '_kill_process_group', new=AsyncMock()):
-            await self.drain()
+            try:
+                await self.drain()
+                await asyncio.wait_for(asyncio.gather(*client._recovery_tasks), timeout=2)
+            finally:
+                await client.close()
         self.assertEqual([call.args[1] for call in spawn.await_args_list], ['send', 'send-recover'])
         self.assertEqual(self.items()[0]['status'], 'uncertain')
 

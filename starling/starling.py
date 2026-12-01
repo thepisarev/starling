@@ -7,6 +7,7 @@ import secrets
 import signal
 import time
 import logging
+from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -55,6 +56,58 @@ class StarlingClient:
     @property
     def pending_control_recovery(self) -> set[str] | None:
         return None if "*" in self._recovery_pending else set(self._recovery_pending)
+
+    @classmethod
+    async def _spawn_process(cls, *args: str, **kwargs: Any) -> asyncio.subprocess.Process:
+        # CPython can hang if cancelled while attaching subprocess pipes
+        # (python/cpython#125502). Let startup hand us the process first.
+        startup = asyncio.create_task(asyncio.create_subprocess_exec(
+            *args, start_new_session=True, **kwargs,
+        ))
+        try:
+            return await asyncio.shield(startup)
+        except asyncio.CancelledError:
+            async def reap_after_startup() -> None:
+                try:
+                    process = await startup
+                except OSError:
+                    return  # Startup failed without returning a process handle.
+                if process.stdin is not None:
+                    process.stdin.close()
+                communication = asyncio.create_task(process.communicate())
+                await cls._kill_process_group(process, communication)
+
+            await cls._finish_cleanup(reap_after_startup())
+            raise
+
+    @staticmethod
+    async def _finish_cleanup(cleanup: Coroutine[Any, Any, None]) -> None:
+        # Defer further cancellation until the process has been reaped.
+        task = asyncio.create_task(cleanup)
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+        task.result()
+        if cancelled:
+            raise asyncio.CancelledError
+
+    @classmethod
+    async def _communicate(
+        cls, process: asyncio.subprocess.Process, *, timeout: float, stdin: bytes | None = None,
+    ) -> tuple[bytes, bytes]:
+        call = process.communicate() if stdin is None else process.communicate(stdin)
+        communication = asyncio.create_task(call)
+        try:
+            done, _ = await asyncio.wait({communication}, timeout=timeout)
+            if not done:
+                raise asyncio.TimeoutError
+            return communication.result()
+        except BaseException:
+            await cls._finish_cleanup(cls._kill_process_group(process, communication))
+            raise
 
     @staticmethod
     async def _kill_process_group(
@@ -114,13 +167,12 @@ class StarlingClient:
         deadline = time.monotonic() + duration
         environment = dict(os.environ, STARLING_DEADLINE_MONOTONIC=str(deadline))
         try:
-            proc = await asyncio.create_subprocess_exec(
+            proc = await self._spawn_process(
                 str(self.executable),
                 *args,
                 stdin=asyncio.subprocess.PIPE if stdin is not None else None,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
                 env=environment,
             )
         except OSError as exc:
@@ -129,18 +181,12 @@ class StarlingClient:
             if args and args[0] == "send":
                 raise StarlingSpawnError(str(exc)) from exc
             raise
-        communication = asyncio.create_task(proc.communicate(stdin))
         try:
-            stdout, stderr = await asyncio.wait_for(
-                asyncio.shield(communication), timeout=max(0.001, deadline - time.monotonic())
+            stdout, stderr = await self._communicate(
+                proc, stdin=stdin, timeout=max(0.001, deadline - time.monotonic()),
             )
         except asyncio.TimeoutError:
-            await self._kill_process_group(proc, communication)
             raise StarlingError(tr('transport.timeout', command=" ".join(args))) from None
-        except BaseException:
-            # Cancellation must still reap the subprocess and its descendants.
-            await self._kill_process_group(proc, communication)
-            raise
         if proc.returncode != 0:
             message = stderr.decode("utf-8", "replace").strip()
             # These exact diagnostics precede load-buffer/paste-buffer in starling.
