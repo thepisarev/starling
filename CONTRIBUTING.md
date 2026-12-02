@@ -18,6 +18,20 @@ python -m pytest
 
 Tests do not need a real bot, Telegram or Claude: they use fakes. Please add a test with each fix.
 
+## The bridge runs sandboxed
+
+The installed service (`config/starling-telegram.service`) runs with `ProtectHome=read-only`.
+It can write only to:
+
+- `~/.local/share/starling-telegram` — its data dir (state, inbox, outbox, `tmp/`); put caches and downloaded models here, e.g. `models/`;
+- `~/.local/state/starling`;
+- `~/workspaces` and `~/worktrees`.
+
+Anything else under `$HOME` (for example `~/.cache`) is read-only for the bridge, even though it works when you run tests from a shell.
+
+The bridge has its own virtualenv at `~/.local/share/starling-telegram/venv`. Optional dependencies must be installed with
+`~/.local/share/starling-telegram/venv/bin/pip install …`, then `systemctl --user restart starling-telegram`.
+
 ## Ground rules
 
 - **Never lose a message.** Delivery changes need a test that shows the message arrives exactly once.
