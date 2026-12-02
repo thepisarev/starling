@@ -119,6 +119,34 @@ def split_audio(path: Path, directory: Path, chunk_seconds: int = CHUNK_SECONDS)
     return pieces
 
 
+async def _transcribe_in_pieces(transcribe_one, path: Path) -> str:
+    """Transcribe a recording, splitting it into pieces when it is too large or long.
+
+    Shared by every backend: a short recording goes straight through, a long
+    one is re-encoded into ten-minute FLAC pieces and the per-piece texts are
+    joined in order. A silent piece inside a long recording is normal and
+    skipped; silence everywhere is an error.
+    """
+    if not await asyncio.to_thread(needs_split, path):
+        return await transcribe_one(path)
+    directory = Path(tempfile.mkdtemp(prefix=f".{path.name}-parts-", dir=path.parent))
+    try:
+        pieces = await asyncio.to_thread(split_audio, path, directory)
+        texts = []
+        for piece in pieces:
+            try:
+                texts.append(await transcribe_one(piece))
+            except TranscriptionError as exc:
+                # A silent piece is normal inside a long recording.
+                if type(exc) is not TranscriptionError or str(exc) != tr("audio_silent"):
+                    raise
+        if not texts:
+            raise TranscriptionError(tr('audio_silent'))
+        return "\n".join(texts)
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
 class GroqWhisper:
     def __init__(
         self,
@@ -135,25 +163,12 @@ class GroqWhisper:
         self._transport = transport
         self._total_timeout = total_timeout
 
+    @property
+    def label(self) -> str:
+        return self._model
+
     async def transcribe(self, path: Path) -> str:
-        if not await asyncio.to_thread(needs_split, path):
-            return await self._transcribe_one(path)
-        directory = Path(tempfile.mkdtemp(prefix=f".{path.name}-parts-", dir=path.parent))
-        try:
-            pieces = await asyncio.to_thread(split_audio, path, directory)
-            texts = []
-            for piece in pieces:
-                try:
-                    texts.append(await self._transcribe_one(piece))
-                except TranscriptionError as exc:
-                    # A silent piece is normal inside a long recording.
-                    if type(exc) is not TranscriptionError or str(exc) != tr("audio_silent"):
-                        raise
-            if not texts:
-                raise TranscriptionError(tr('audio_silent'))
-            return "\n".join(texts)
-        finally:
-            shutil.rmtree(directory, ignore_errors=True)
+        return await _transcribe_in_pieces(self._transcribe_one, path)
 
     async def _transcribe_one(self, path: Path) -> str:
         try:
@@ -211,3 +226,86 @@ class GroqWhisper:
         if refused:
             raise TranscriptionError(tr('audio_rejected')) from None
         raise TemporaryTranscriptionError(tr('audio_failed')) from None
+
+
+class LocalWhisper:
+    """On-device transcription with faster-whisper (no network, no API key).
+
+    The faster-whisper package is an optional dependency: it is imported
+    lazily on the first transcription, so the bot still starts without it.
+    The model downloads on first use (~75 MB for ``tiny``) and is cached by
+    faster-whisper. Pass ``model_factory`` in tests to avoid the real model.
+    """
+
+    def __init__(
+        self,
+        model: str = "tiny",
+        *,
+        device: str = "auto",
+        compute_type: str = "default",
+        model_factory=None,
+    ) -> None:
+        self._model_name = model
+        self._device = device
+        self._compute_type = compute_type
+        self._model_factory = model_factory
+        self._model = None
+
+    @property
+    def label(self) -> str:
+        return f"{self._model_name} (local)"
+
+    def _ensure_model(self):
+        if self._model is None:
+            if self._model_factory is not None:
+                self._model = self._model_factory(
+                    self._model_name, self._device, self._compute_type
+                )
+            else:
+                try:
+                    from faster_whisper import WhisperModel
+                except ImportError:
+                    raise TranscriptionError(tr("audio_local_unavailable")) from None
+                try:
+                    self._model = WhisperModel(
+                        self._model_name, device=self._device, compute_type=self._compute_type
+                    )
+                except Exception:
+                    raise TranscriptionError(tr("audio_failed")) from None
+        return self._model
+
+    async def transcribe(self, path: Path) -> str:
+        return await _transcribe_in_pieces(self._transcribe_one, path)
+
+    async def _transcribe_one(self, path: Path) -> str:
+        model = await asyncio.to_thread(self._ensure_model)
+        try:
+            text = await asyncio.to_thread(self._transcribe_sync, model, path)
+        except TranscriptionError:
+            raise
+        except Exception:
+            raise TranscriptionError(tr("audio_failed")) from None
+        if not text:
+            raise TranscriptionError(tr("audio_silent"))
+        return text
+
+    @staticmethod
+    def _transcribe_sync(model, path: Path) -> str:
+        # Consume the segment generator inside the worker thread: iterating
+        # it is where the inference happens.
+        segments, _info = model.transcribe(str(path))
+        return " ".join(segment.text.strip() for segment in segments).strip()
+
+
+def build_transcriber(config):
+    """Pick the transcription backend for a config.
+
+    An STT endpoint (STT_API_KEY) wins; without one, voice notes are
+    transcribed on-device with faster-whisper; ``local_stt_model`` None
+    (STT_LOCAL_MODEL=off) means text only.
+    """
+    if config.groq_api_key:
+        return GroqWhisper(config.groq_api_key, config.groq_base_url, config.groq_model)
+    if config.local_stt_model:
+        return LocalWhisper(config.local_stt_model)
+    return None

@@ -112,7 +112,7 @@ from .transcript import (
     _record_time,
     sendable_event,
 )
-from .voice import AUDIO_TYPES, GroqWhisper, TemporaryTranscriptionError, TranscriptionError, needs_split
+from .voice import AUDIO_TYPES, TemporaryTranscriptionError, TranscriptionError, build_transcriber, needs_split
 
 logger = logging.getLogger(__name__)
 MAX_TELEGRAM_TEXT = 3800
@@ -283,9 +283,7 @@ class Bridge:
             Path(os.environ.get("STARLING_HOOK") or "~/.local/libexec/starling-hook").expanduser()))
         if self.starling.fast is not None:
             self.starling.fast.claude_projects = config.claude_projects_dir.expanduser()
-        self.whisper = GroqWhisper(
-            config.groq_api_key, config.groq_base_url, config.groq_model
-        ) if config.groq_api_key else None
+        self.whisper = build_transcriber(config)
         self.attachment_summary_lock = asyncio.Lock()
         self.attachment_tasks: dict[str, asyncio.Task[None]] = {}
         self.attachment_timers: dict[str, asyncio.TimerHandle] = {}
@@ -6602,7 +6600,7 @@ class Bridge:
                     muted=tr('bridge.health.off') if self.muted() else tr('bridge.health.on'),
                     limit=self.config.max_attachment_bytes // 1024 // 1024,
                     api=self.config.telegram_api_base or tr('bridge.health.cloud'),
-                    voice=self.config.groq_model if self.whisper else tr('bridge.health.no_voice'),
+                    voice=self.whisper.label if self.whisper else tr('bridge.health.no_voice'),
                 )
             )
         except (StarlingError, OSError) as exc:

@@ -17,7 +17,7 @@ class EnglishInterfaceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, BOT_LANG="en"))
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        config = replace(test_questions.QuestionTests.config(root), groq_api_key="", status_dir=root / "status")
+        config = replace(test_questions.QuestionTests.config(root), groq_api_key="", local_stt_model=None, status_dir=root / "status")
         self.bridge = Bridge(config)
         self.addCleanup(self.bridge.state.close)
         self.bot = FakeBot()
