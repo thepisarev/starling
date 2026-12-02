@@ -35,6 +35,13 @@ def _attachment_limit(api_base: str | None) -> int:
     return LOCAL_ATTACHMENT_BYTES if api_base else CLOUD_ATTACHMENT_BYTES
 
 
+def _local_stt_model() -> str | None:
+    raw = os.environ.get("STT_LOCAL_MODEL", "").strip()
+    if raw.lower() in {"off", "none", "disabled"}:
+        return None
+    return raw or "tiny"
+
+
 @dataclass(frozen=True)
 class Config:
     telegram_bot_token: str
@@ -47,6 +54,7 @@ class Config:
     max_voice_seconds: int
     max_voice_bytes: int
     poll_seconds: float
+    local_stt_model: str | None = "tiny"
     workspaces_dir: Path = Path("~/workspaces")
     claude_projects_dir: Path = Path("~/.claude/projects")
     status_dir: Path = Path("~/.local/state/starling/statusline")
@@ -107,6 +115,9 @@ class Config:
             poll_seconds=max(
                 1.0, float(os.environ.get("STARLING_POLL_SECONDS", "2.0"))
             ),
+            # No STT endpoint: transcribe on-device with faster-whisper.
+            # STT_LOCAL_MODEL picks the model (tiny by default); off disables voice.
+            local_stt_model=_local_stt_model(),
             workspaces_dir=Path(
                 os.environ.get("STARLING_WORKSPACES_DIR", "~/workspaces")
             ).expanduser(),

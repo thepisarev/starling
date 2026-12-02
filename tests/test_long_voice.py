@@ -105,3 +105,27 @@ def test_unreadable_large_file_is_a_refusal(tmp_path):
     )
     with pytest.raises(TranscriptionError):
         asyncio.run(whisper.transcribe(source))
+
+
+def test_local_whisper_splits_long_recording(tmp_path):
+    from starling.voice import LocalWhisper
+
+    source = tmp_path / "long.m4a"
+    make_m4a(source, 25 * 60)
+    texts = iter([["первый"], [], ["третий"]])
+    calls = []
+
+    class Segment:
+        def __init__(self, text):
+            self.text = text
+
+    class FakeModel:
+        def transcribe(self, path):
+            calls.append(path)
+            return ([Segment(text) for text in next(texts)], None)
+
+    whisper = LocalWhisper(model_factory=lambda *args: FakeModel())
+    assert asyncio.run(whisper.transcribe(source)) == "первый\nтретий"
+    assert len(calls) == 3
+    assert all(str(path).endswith(".flac") for path in calls)
+    assert not [entry for entry in tmp_path.iterdir() if entry.name.startswith(".long.m4a-parts-")]
