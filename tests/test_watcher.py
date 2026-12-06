@@ -915,6 +915,7 @@ class WatcherTests(unittest.IsolatedAsyncioTestCase):
                         "path": str(staged),
                         "filename": "result.png",
                         "caption": "Готовый макет",
+                        "created_at": bridge.started_at + 1,
                     }
                 ),
                 encoding="utf-8",

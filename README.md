@@ -42,13 +42,14 @@ Most Telegram bridges for Claude Code are weekend scripts: one session, plain te
 | **Sessions** | list, switch, start, resume by ID, rename, interrupt, stop; per-session history with paging |
 | **Messaging** | text routed to the selected session; Reply routes to the source session; busy-session queueing |
 | **Delivery** | per-message confirmation via hooks; transcript fallback; pacing and an emergency brake against floods |
-| **Questions & approvals** | `AskUserQuestion`, MCP elicitation and tool permissions as one-time buttons |
+| **Questions & approvals** | `AskUserQuestion`, MCP elicitation and tool permissions as one-time buttons; when Claude stops on any other terminal prompt, you get a card with its options |
 | **Voice** | voice notes transcribed by any OpenAI-compatible endpoint — Groq, OpenAI or your local Whisper |
 | **Files** | photos, videos, documents up to 20 MB with the cloud Bot API, up to 2 GB with a local Bot API server; files are stored outside your repo and passed to Claude as paths |
 | **Files back** | Claude can send you images and documents; `/file <path>` fetches one on demand |
 | **Control** | `/model`, `/effort`, `/compact`, `/context` with warnings at 70/85/95% |
 | **Rich answers** | Claude's Markdown — bold, code, lists and real tables — renders natively in Telegram |
-| **Ops** | `/status`, `/capture` (terminal snapshot), `/health`, `/queue`, `/off` · `/on` to pause the mirror without stopping Claude |
+| **Terminal** | `/cap` — the live terminal with arrow, Enter, Esc, Tab and 1–9 keys in one message that redraws after each tap; `/x` interrupts the turn (Esc) |
+| **Ops** | `/status`, `/health`, `/queue`, `/off` · `/on` to pause the mirror without stopping Claude; the menu shows the everyday commands, `/help` lists all |
 
 ## Quick start
 

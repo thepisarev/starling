@@ -2,8 +2,10 @@
 
 import asyncio
 import errno
+import json
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +13,8 @@ from unittest.mock import AsyncMock, patch
 
 from starling.bot import Bridge
 from starling.config import Config
-from starling.starling import StarlingError
+from starling.i18n import tr
+from starling.starling import StarlingError, StarlingNotSent
 from starling.state import StateStore
 
 
@@ -165,6 +168,194 @@ class AttachmentQueueTests(unittest.IsolatedAsyncioTestCase):
 
     def items(self):
         return self.bridge.state.attachment_items()
+
+    async def test_first_prompt_bootstraps_the_exact_transcript_and_reads_its_reply(self):
+        claude_id = "123e4567-e89b-42d3-a456-426614174000"
+        cwd = "/home/claude/workspaces/film_v2"
+        project = self.config.claude_projects_dir / "-home-claude-workspaces-film-v2"
+        project.mkdir(parents=True)
+        transcript = project / f"{claude_id}.jsonl"
+        other = project / "123e4567-e89b-42d3-a456-426614174001.jsonl"
+        other.write_text(json.dumps({"type": "assistant", "message": {"content": "Other session"}}) + "\n")
+
+        async def inspect(session_id):
+            claude = {"sessionId": claude_id, "cwd": cwd, "status": "idle"}
+            if transcript.exists():
+                claude["transcript"] = str(transcript)
+            else:
+                claude["expectedTranscript"] = str(transcript)
+            return {"id": session_id, "title": session_id, "active": True, "claude": claude,
+                    "tui": {"class": "ready", "hint": "composer"}}
+
+        self.starling.inspect = inspect
+        self.starling.sessions = {"s-one": True}
+        self.bridge.state.set_owner_chat(100)
+        with patch("starling.bot.time.time", return_value=1001):
+            self.bridge.state.enqueue_attachment_text("s-one", "First prompt", telegram_message_id=3)
+        await self.drain()
+
+        self.assertEqual(self.items()[0]["status"], "delivered")
+        self.assertEqual([(sid, text) for sid, text, _ in self.starling.calls], [("s-one", "First prompt")])
+        self.assertFalse(transcript.exists())
+        cursor = self.bridge.state.cursor("s-one")
+        self.assertEqual((cursor["transcript_path"], cursor["byte_offset"], cursor["pending"]),
+                         (str(transcript), 0, True))
+        await self.bridge._watch_once(self.application, [await inspect("s-one")])
+        self.assertEqual(self.bridge.state.cursor("s-one"), cursor)
+        self.assertFalse(self.bridge.state.has_transcript_watermark(str(other), other.stem))
+
+        # Claude can complete the whole turn before the next registry poll.
+        transcript.write_text(
+            json.dumps({"type": "user", "message": {"content": "First prompt"}}) + "\n"
+            + json.dumps({"type": "assistant", "message": {"content": "First reply"}}) + "\n",
+            encoding="utf-8",
+        )
+        info = await inspect("s-one")
+        await self.bridge._watch_once(self.application, [info])
+        await self.bridge._watch_once(self.application, [info])
+        self.assertEqual(sum("First reply" in message.text for message in self.bot.messages), 1)
+        self.assertFalse(any("Other session" in message.text for message in self.bot.messages))
+        cursor = self.bridge.state.cursor("s-one")
+        self.assertEqual((cursor["transcript_path"], cursor["byte_offset"], cursor["pending"]),
+                         (str(transcript), transcript.stat().st_size, False))
+        self.assertTrue(self.bridge.state.has_transcript_watermark(str(transcript), claude_id))
+
+    async def test_expected_transcript_requires_a_ready_composer_and_matching_session_id(self):
+        claude_id = "123e4567-e89b-42d3-a456-426614174000"
+        project = self.config.claude_projects_dir / "-home-claude-workspaces-film"
+        info = {
+            "id": "s-one", "active": True, "claude": {
+                "sessionId": claude_id, "cwd": "/home/claude/workspaces/film",
+                "expectedTranscript": str(project / f"{claude_id}.jsonl"),
+            },
+            "tui": {"class": "modal", "hint": "trust"},
+        }
+        self.starling.inspect = AsyncMock(return_value=info)
+        self.starling.sessions = {"s-one": True}
+        with patch("starling.bot.time.time", return_value=1001):
+            self.bridge.state.enqueue_attachment_text("s-one", "First prompt", telegram_message_id=3)
+        with self.assertLogs("starling.bot", level="WARNING") as captured:
+            await self.drain()
+            info["tui"] = {"class": "ready", "hint": "composer"}
+            info["claude"]["expectedTranscript"] = str(project / "123e4567-e89b-42d3-a456-426614174001.jsonl")
+            await self.drain(at=1005, force=True)
+        self.assertEqual(len(captured.output), 2)
+        self.assertTrue(all("Attachment delivery preparation failed for s-one" in row for row in captured.output))
+        self.assertEqual(self.starling.calls, [])
+        self.assertIsNone(self.bridge.state.cursor("s-one"))
+
+    async def test_ready_pane_wakes_the_first_prompt_before_its_retry_timer(self):
+        claude_id = "123e4567-e89b-42d3-a456-426614174000"
+        path = self.config.claude_projects_dir / "work" / f"{claude_id}.jsonl"
+        info = {"id": "s-one", "active": True, "claude": {
+            "sessionId": claude_id, "expectedTranscript": str(path),
+        }, "tui": {"class": "modal"}}
+        self.starling.inspect = AsyncMock(return_value=info)
+        self.bridge._set_live_owners([info])
+        self.bridge.attachment_tui_class["s-one"] = "modal"
+        self.bridge.state.enqueue_attachment_text("s-one", "First prompt")
+        with patch("starling.bot.time.time", return_value=1000):
+            await self.bridge._deliver_attachments("s-one", now=1000, force=False)
+            head = self.items()[0]
+            self.assertGreater(self.bridge.state.attachment_next_wake("s-one"), 1000)
+            self.assertFalse(self.starling.calls)
+            info["tui"] = {"class": "ready", "hint": "composer"}
+            await self.bridge._watch_tui_gates(self.application, [info])
+            await self.settle_workers()
+        self.assertEqual(self.starling.calls, [("s-one", "First prompt", head["delivery_id"])])
+        self.assertEqual(self.items()[0]["status"], "delivered")
+
+    async def test_new_transcript_or_prompt_journal_wakes_the_existing_delivery(self):
+        for missing in ("transcript", "journal"):
+            with self.subTest(missing=missing):
+                path = self.config.claude_projects_dir / "work" / "123e4567-e89b-42d3-a456-426614174000.jsonl"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                info = {"id": "s-one", "active": True, "claude": {"sessionId": path.stem}}
+                journal = Path(self.temp.name) / "starling/sessions/deliveries/s-one/prompts.jsonl"
+                self.bridge.starling_state_root = Path(self.temp.name) / "starling"
+                if missing == "journal":
+                    info["claude"]["transcript"] = str(path)
+                    original_send = self.starling.send
+                    self.starling.send = AsyncMock(side_effect=StarlingNotSent(tr("transport.journal_unavailable")))
+                self.starling.inspect = AsyncMock(return_value=info)
+                self.bridge._set_live_owners([info])
+                self.bridge.state.enqueue_attachment_text("s-one", missing)
+                with patch("starling.bot.time.time", return_value=1000):
+                    await self.bridge._attachment_worker(self.application, "s-one")
+                    timer = self.bridge.attachment_timers["s-one"]
+                    self.bridge._wake_recovered_attachment_queues(self.application)
+                    self.assertIs(self.bridge.attachment_timers["s-one"], timer)
+                    head = self.bridge.state.attachment_queue_head("s-one")
+                    if missing == "transcript":
+                        path.touch()
+                        info["claude"]["transcript"] = str(path)
+                    else:
+                        self.starling.send = original_send
+                        journal.parent.mkdir(parents=True)
+                        journal.write_text("fixture")
+                    self.bridge._wake_recovered_attachment_queues(self.application)
+                    self.assertTrue(timer.cancelled())
+                    await self.settle_workers()
+                self.assertEqual(self.starling.calls[-1], ("s-one", missing, head["delivery_id"]))
+                self.assertIsNone(self.bridge.state.attachment_queue_head("s-one"))
+
+    async def test_stopped_session_with_many_batches_posts_only_one_card(self):
+        self.bridge.state.set_owner_chat(100)
+        for number in range(10):
+            self.bridge.state.enqueue_attachment_text("s-one", f"Queued {number}")
+        for _ in range(8):
+            self.bridge.state.mark_attachment_session_unavailable("s-one")
+            await self.bridge._update_attachment_summaries(self.bot)
+        self.assertEqual(len(self.cards()), 1)
+        self.assertEqual(len(self.bot.messages), 1)
+        self.assertFalse(self.bot.edits)
+        self.assertEqual(len(self.items()), 10)
+
+    async def test_rollout_keeps_preexisting_stopped_queues_silent(self):
+        state = self.bridge.state
+        state.set_owner_chat(100)
+        for number in range(12):
+            state.enqueue_attachment_text(f"s-old-{number}", "Old queued text")
+        with state._db:
+            state._db.execute("ALTER TABLE attachment_batches DROP COLUMN summary_stopped_quiet")
+            # The live database can have both quiet and dirty old batches.
+            state._db.execute("UPDATE attachment_batches SET summary_legacy_quiet=1,summary_dirty=0 WHERE id%2=0")
+        state.close()
+        self.bridge.state = StateStore(self.config.state_db)
+        self.bridge._eligible_session = AsyncMock(return_value=False)
+        self.bridge._follow_resumed_queue = AsyncMock(return_value=None)
+        self.bridge.registry_available = True
+        for step in range(8):
+            with patch("starling.bot.time.time", return_value=1000 + 3 * step):
+                await self.bridge._process_attachment_queue(self.application)
+        self.assertFalse(self.bot.messages)
+        self.assertEqual(len(self.items()), 12)
+        self.assertTrue(all(row["status"] == "blocked" for row in self.items()))
+        batches = self.bridge.state.attachment_batches()
+        self.assertTrue(all(row["summary_stopped_quiet"] for row in batches))
+        self.assertEqual([row["summary_legacy_quiet"] for row in batches], [0, 1] * 6)
+
+    async def test_stopped_card_budget_is_global_and_survives_reopening_state(self):
+        state = self.bridge.state
+        state.set_owner_chat(100)
+        for number in range(5):
+            sid = f"s-new-{number}"
+            state.enqueue_attachment_text(sid, "New queued text")
+            for _ in range(3):
+                state.mark_attachment_session_unavailable(sid)
+        self.bridge._eligible_session = AsyncMock(return_value=False)
+        for step in range(3):
+            with patch("starling.bot.time.time", return_value=1000 + 3 * step):
+                await self.bridge._update_attachment_summaries(self.bot)
+            self.assertEqual(len(self.cards()), step + 1)
+        state.close()
+        self.bridge.state = StateStore(self.config.state_db)
+        with patch("starling.bot.time.time", return_value=1010):
+            await self.bridge._update_attachment_summaries(self.bot)
+        self.assertEqual(len(self.cards()), 3)
+        with patch("starling.bot.time.time", return_value=4600):
+            await self.bridge._update_attachment_summaries(self.bot)
+        self.assertEqual(len(self.cards()), 4)
 
     async def test_unicode_basename_reserves_prefix_and_partial_suffix_bytes(self):
         for number, name in enumerate(("я" * 116 + ".txt", "名" * 120 + ".pdf"), 1):
@@ -446,8 +637,10 @@ class AttachmentQueueTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_retry_button_delivers_before_backoff_expires(self):
         await self.receive()
-        self.starling.failures = 1
+        self.starling.failures = 3
         await self.drain()
+        await self.drain(1005)
+        await self.drain(1006)
         keyboard = self.cards()[0].reply_markup
         button = next(button for row in keyboard.inline_keyboard for button in row
                       if "Дослать сейчас" in button.text)
@@ -456,10 +649,10 @@ class AttachmentQueueTests(unittest.IsolatedAsyncioTestCase):
             data=button.callback_data, answer=AsyncMock(),
             edit_message_reply_markup=AsyncMock(),
         )
-        with patch("starling.bot.time.time", return_value=1005):
+        with patch("starling.bot.time.time", return_value=1007):
             await self.bridge.callback(update, self.application)
             await self.settle_workers()
-        self.assertEqual(len(self.starling.calls), 2)
+        self.assertEqual(len(self.starling.calls), 4)
         self.assertEqual(self.items()[0]["status"], "delivered")
 
     async def test_failed_first_chunk_cannot_be_overtaken(self):
@@ -546,7 +739,8 @@ class AttachmentQueueTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.state.claim_attachment(1, "s-one", "", "Ответ", "yes", 1,
             file_id=None, kind="text", inbox_only=True,
             question_route={"payload": {"event_id": "stopped", "index": 0}})
-        await self.drain()
+        for at in (1004, 1009, 1014):
+            await self.drain(at)
         self.assertFalse(self.starling.calls)
         card = self.bot.messages[-1]
         self.assertIn("остановлена", card.text)
@@ -573,7 +767,8 @@ class AttachmentQueueTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.state.set_owner_chat(100)
         self.starling.sessions["s-one"] = False
         self.bridge.state.enqueue_attachment_text("s-one", "answer", telegram_message_id=1)
-        await self.drain()
+        for at in (1004, 1009, 1014):
+            await self.drain(at)
         self.assertFalse(self.starling.calls)
         card = self.bot.messages[-1]
         self.assertIn("остановлена", card.text)
@@ -671,9 +866,11 @@ class AttachmentQueueTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_retry_button_remains_usable_after_same_error_repeats(self):
         await self.receive()
-        self.starling.failures = 2
+        self.starling.failures = 4
         await self.drain()
-        for at in (1005, 1006):
+        await self.drain(1005)
+        await self.drain(1006)
+        for at in (1007, 1008):
             keyboard = self.cards()[0].reply_markup
             button = next(b for row in keyboard.inline_keyboard for b in row
                           if b.text == "Дослать сейчас")
@@ -685,7 +882,7 @@ class AttachmentQueueTests(unittest.IsolatedAsyncioTestCase):
             with patch("starling.bot.time.time", return_value=at):
                 await self.bridge.callback(update, self.application)
                 await self.settle_workers()
-        self.assertEqual(len(self.starling.calls), 3)
+        self.assertEqual(len(self.starling.calls), 5)
         self.assertEqual(self.items()[0]["status"], "delivered")
 
     async def test_same_album_late_arrival_keeps_summary_and_frozen_retry(self):
@@ -800,6 +997,100 @@ class AttachmentQueueTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Дослать сейчас", labels)
             self.assertIn("Очистить очередь", labels)
 
+    async def test_status_and_why_report_fifo_blocker_with_one_probe(self):
+        self.bridge.state.enqueue_attachment_text("s-one", "first", now=1000)
+        delivery = self.bridge.state.prepare_attachment_delivery("s-one", now=1001)
+        self.bridge.state.finish_attachment_delivery(
+            delivery["id"], "Prompt journal is unavailable; prompt was not sent", now=1001,
+        )
+        self.bridge.state.enqueue_attachment_text("s-one", "second", now=1002)
+        self.bridge.state.enqueue_attachment_text("s-two", "another session", now=900)
+        await self.bridge.status(self.update(98), self.application)
+        status = self.bot.messages[-1]
+        self.assertIn("2, с 1970-01-01 00:16 UTC", status.text)
+        self.assertIn("ждёт журнал Claude", status.text)
+        self.assertEqual([b.text for row in status.reply_markup.inline_keyboard for b in row],
+                         ["Отправить пробное"])
+
+        await self.bridge.queue(self.update(99), self.application)
+        button = next(b for row in self.bot.messages[-2].reply_markup.inline_keyboard
+                      for b in row if b.text == "Почему не уходит?")
+        update = self.update(100)
+        update.callback_query = SimpleNamespace(data=button.callback_data, answer=AsyncMock())
+        update.effective_user.id = 2
+        message_count = len(self.bot.messages)
+        await self.bridge.callback(update, self.application)
+        self.assertEqual(len(self.bot.messages), message_count)
+        update.effective_user.id = 1
+        await self.bridge.callback(update, self.application)
+        why = self.bot.messages[-1]
+        self.assertIn("Очередь сессии «s-one»", why.text)
+        self.assertIn("ждёт журнал Claude", why.text)
+        self.assertEqual(len(why.reply_markup.inline_keyboard), 1)
+
+        await self.click_attachment("", at=1001.1, button=why.reply_markup.inline_keyboard[0][0])
+        self.assertEqual(self.starling.calls[0][2], delivery["id"])
+        self.assertTrue(all(row["status"] == "delivered" for row in self.items() if row["session_id"] == "s-one"))
+        self.assertEqual(self.items()[-1]["status"], "pending")
+
+    async def test_diagnostic_clear_keeps_messages_added_after_status(self):
+        self.bridge.state.set_setting("muted", "1")
+        self.bridge.state.enqueue_attachment_text("s-one", "before status")
+        await self.bridge.status(self.update(98), self.application)
+        status = self.bot.messages[-1]
+        clear = status.reply_markup.inline_keyboard[0][0]
+        self.assertEqual(clear.text, "Снять с очереди")
+        self.bridge.state.enqueue_attachment_text("s-one", "after status")
+        await self.click_attachment("", at=time.time(), button=clear)
+        confirm = self.bot.messages[-1].reply_markup.inline_keyboard[0][0]
+        self.assertEqual(confirm.text, "Да, очистить")
+        await self.click_attachment("", at=time.time(), button=confirm)
+        self.assertEqual([row["removed"] for row in self.items()], [1, 0])
+
+    async def test_diagnostic_token_tracks_head_and_error_across_status_changes(self):
+        self.bridge.state.set_setting("muted", "1")
+        self.bridge.state.enqueue_attachment_text("s-one", "waiting")
+        head = self.items()[0]
+        _, first = self.bridge._queue_diagnostic("s-one")
+        with self.bridge.state._db:
+            self.bridge.state._db.execute(
+                "UPDATE attachment_queue SET status='inserting' WHERE id=?", (head["id"],),
+            )
+        await self.click_attachment("", at=time.time(), button=first.inline_keyboard[0][0])
+        self.assertEqual(self.bot.messages[-1].reply_markup.inline_keyboard[0][0].text, "Да, очистить")
+
+        with self.bridge.state._db:
+            self.bridge.state._db.execute("UPDATE attachment_queue SET status='blocked' WHERE id=?", (head["id"],))
+        _, second = self.bridge._queue_diagnostic("s-one")
+        with self.bridge.state._db:
+            self.bridge.state._db.execute(
+                "UPDATE attachment_queue SET last_error='new reason' WHERE id=?", (head["id"],),
+            )
+        await self.click_attachment("", at=time.time(), button=second.inline_keyboard[0][0])
+        self.assertEqual(self.bot.messages[-1].text, tr("bridge.queue.diagnostic.changed"))
+
+    async def test_status_explains_outgoing_unknown_without_retrying_it(self):
+        delivery_id = self.bridge.state.enqueue_delivery(
+            "s-one", "response:1", {"parts": [{"kind": "plain", "status": "unknown", "text": "answer"}]},
+        )
+        self.bridge.state.update_delivery(delivery_id, status="unknown")
+        await self.bridge.status(self.update(98), self.application)
+        status = self.bot.messages[-1]
+        self.assertIn("В Telegram ждут ответы: 1", status.text)
+        self.assertIn("Telegram не подтвердил доставку", status.text)
+        button = status.reply_markup.inline_keyboard[0][0]
+        self.assertEqual(button.callback_data, f"delivery-skip:{delivery_id}")
+        self.assertEqual(self.bridge.state.delivery(delivery_id)["status"], "unknown")
+
+    async def test_status_keeps_the_stopped_recipient_when_its_queue_is_waiting(self):
+        self.starling.sessions["s-one"] = False
+        self.bridge.state.enqueue_attachment_text("s-one", "waiting")
+        await self.bridge.status(self.update(98), self.application)
+        status = self.bot.messages[-1]
+        self.assertIn("Сессия остановлена или недоступна", status.text)
+        self.assertEqual(status.reply_markup.inline_keyboard[0][0].text, "Снять с очереди")
+        self.assertEqual(self.bridge.state.active_session(), "s-one")
+
     async def test_telegram_summary_failure_does_not_lose_saved_files(self):
         from telegram.error import TelegramError
 
@@ -865,7 +1156,7 @@ class AttachmentQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["status"] for row in self.items()], ["uncertain", "pending", "pending"])
         self.assertEqual(self.items()[0]["delivery_id"], delivery_id)
         self.assertEqual([b.text for row in self.cards()[0].reply_markup.inline_keyboard for b in row],
-                         ["Дослать заново", "Уже дошло", "Убрать"])
+                         ["Дослать заново", "Уже дошло", "Убрать", "Почему не уходит?"])
         self.assertIsNone(self.bridge.state.attachment_next_wake("s-one", now=2001))
 
     async def test_several_uncertain_rows_follow_queue_order_and_name_their_file(self):
@@ -886,7 +1177,7 @@ class AttachmentQueueTests(unittest.IsolatedAsyncioTestCase):
         card = self.cards()[0]
         self.assertIn("Исход вставки неизвестен", card.text)
         self.assertEqual([b.text for row in card.reply_markup.inline_keyboard for b in row],
-                         ["Дослать заново", "Уже дошло", "Убрать"])
+                         ["Дослать заново", "Уже дошло", "Убрать", "Почему не уходит?"])
         edits_before = [edit for edit in self.bot.edits if edit[0] == card.message_id]
         for at in (1010, 1100, 2000):
             await self.drain(at)
@@ -902,7 +1193,7 @@ class AttachmentQueueTests(unittest.IsolatedAsyncioTestCase):
     async def test_uncertain_resend_new_receipt_exact_rows_and_payload_and_stale_buttons(self):
         old_id = await self.make_uncertain()
         original = self.starling.calls[0]
-        old_buttons = [b for row in self.cards()[0].reply_markup.inline_keyboard for b in row]
+        old_buttons = list(self.cards()[0].reply_markup.inline_keyboard[0])
         await self.receive(2, at=1005, group="album")
         await self.click_attachment("Дослать заново", button=old_buttons[0])
         self.assertEqual(self.starling.calls[1][:2], original[:2])

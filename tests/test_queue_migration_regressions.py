@@ -59,20 +59,17 @@ class QueueMigrationTests(unittest.TestCase):
         self.assertEqual(self.state.attachment_batches(dirty_only=True), [])
         self.assertEqual(self.state.uncertain_attachment_deliveries(batch)[0]["id"], delivery_id)
 
-    def test_legacy_batches_start_quiet_and_new_unavailability_wakes_them(self):
+    def test_legacy_batches_stay_quiet_when_poll_finds_session_unavailable(self):
         for number in range(10):
             batch = self.state.enqueue_attachment_text("dead", str(number), now=number)
             self.state.save_attachment_summary(batch, None, None, now=number)
         self.reopen_as_legacy()
         self.assertEqual(self.state.attachment_batches(dirty_only=True), [])
         self.state.mark_attachment_session_unavailable("dead")
-        dirty = self.state.attachment_batches(dirty_only=True)
-        self.assertEqual(len(dirty), 10)
-        self.assertTrue(all(not row["summary_legacy_quiet"] for row in dirty))
+        self.assertEqual(self.state.attachment_batches(dirty_only=True), [])
+        self.assertTrue(all(row["summary_legacy_quiet"] for row in self.state.attachment_batches()))
         self.assertEqual([row["caption"] for row in self.state.attachment_items(session_id="dead")],
                          [str(number) for number in range(10)])
-        for row in dirty:
-            self.state.save_attachment_summary(row["id"], None, None)
         fresh = self.state.enqueue_attachment_text("dead", "new", now=100)
         self.state.mark_attachment_session_unavailable("dead")
         self.assertEqual([b["id"] for b in self.state.attachment_batches(dirty_only=True)], [fresh])
@@ -143,7 +140,7 @@ class QueueMigrationBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("/compact" in m.text and "s-one" in m.text for m in self.bot.messages))
         self.assertEqual(state.attachment_items(session_id="s-one")[0]["kind"], "control")
 
-    async def test_migrated_batches_start_silent_then_new_blocker_gets_one_card(self):
+    async def test_migrated_batches_stay_silent_after_repeated_liveness_checks(self):
         state = self.bridge.state
         state.set_owner_chat(100)
         for number in range(8):
@@ -156,12 +153,11 @@ class QueueMigrationBotTests(unittest.IsolatedAsyncioTestCase):
         await self.bridge._update_attachment_summaries(self.bot)
         self.assertEqual(self.bot.messages, [])
         self.starling.sessions["s-two"] = False
-        self.bridge.state.mark_attachment_session_unavailable("s-two")
+        for _ in range(3):
+            self.bridge.state.mark_attachment_session_unavailable("s-two")
         await self.bridge._update_attachment_summaries(self.bot)
         await self.bridge._update_attachment_summaries(self.bot)
-        self.assertEqual(len(self.bot.messages), 1)
-        self.assertIn("остановлена", self.bot.messages[0].text)
-        self.assertTrue(self.bot.messages[0].reply_markup)
+        self.assertEqual(self.bot.messages, [])
         self.assertEqual([row["caption"] for row in self.bridge.state.attachment_items()],
                          [f"old {number}" for number in range(8)])
         self.assertEqual(self.starling.calls, [])
@@ -204,5 +200,5 @@ class QueueMigrationBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.bot.messages), 1)
         self.assertIn("Исход вставки неизвестен", self.bot.messages[0].text)
         self.assertEqual([button.text for row in self.bot.messages[0].reply_markup.inline_keyboard
-                          for button in row], ["Дослать заново", "Уже дошло", "Убрать"])
+                          for button in row], ["Дослать заново", "Уже дошло", "Убрать", "Почему не уходит?"])
         self.assertFalse(state.attachment_batches()[0]["summary_legacy_quiet"])

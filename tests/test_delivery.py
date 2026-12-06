@@ -20,6 +20,7 @@ from starling.bot import Bridge, _cloud_send_rich_message, split_text
 from starling.config import Config
 from starling.history import conversation_page
 from starling.transcript import read_assistant_records
+from test_flood_safety import OutgoingClock
 
 UUID = "123e4567-e89b-42d3-a456-426614174000"
 UUID_NEW = "123e4567-e89b-42d3-a456-426614174001"
@@ -82,6 +83,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.state.set_active_session("s-one")
         self.bot = RecordingBot()
         self.app = SimpleNamespace(bot=self.bot)
+        OutgoingClock().start(self)
 
     def session(self, path=None, uuid=UUID, session="s-one"):
         return {"id": session, "title": "One", "active": True,
@@ -351,8 +353,9 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         unknown = [item for item in self.bridge.state.deliveries("s-one") if item["status"] == "unknown"]
         self.assertEqual(len(unknown), 1)
         self.assertIn("recover this answer", json.dumps(unknown, ensure_ascii=False))
-        notices = [text for text in self.bot.messages if "не знает, дошло ли" in text.lower()]
+        notices = [text for text in self.bot.messages if "Telegram не подтвердил доставку" in text]
         self.assertEqual(len(notices), 1)
+        self.assertIn("«recover this answer»", notices[0])
         self.assertTrue(any(self.bot.markups), "unknown outcome needs an explicit retry button")
         self.bridge.state.close()
         self.bridge = self.new_bridge()
@@ -381,7 +384,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         unknown = [item for item in self.bridge.state.deliveries("s-one") if item["status"] == "unknown"]
         self.assertEqual(len(unknown), 1)
         self.assertEqual(len(self.bot.messages), 1, "one unresolved send needs a recovery notice")
-        self.assertIn("не знает, дошло ли", self.bot.messages[0])
+        self.assertIn("Telegram не подтвердил доставку: «survive crash»", self.bot.messages[0])
         callbacks = [button.callback_data for row in self.bot.markups[0].inline_keyboard for button in row]
         self.assertIn("delivery:" + unknown[0]["id"], callbacks)
         self.assertIn("delivery-skip:" + unknown[0]["id"], callbacks)
@@ -441,7 +444,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             await self.bridge._drain_deliveries(self.app, "s-one")
             await self.bridge._drain_deliveries(self.app, "s-one")
         self.assertEqual(len(self.bot.messages), 1)
-        self.assertIn("не знает, дошло ли", self.bot.messages[0])
+        self.assertIn("Telegram не подтвердил доставку: «uncertain answer»", self.bot.messages[0])
         self.bot._post.assert_awaited_once()
         self.assertEqual(self.bridge.state.delivery(item["id"])["notice"], "sent")
         self.assertEqual(self.bridge.state.delivery(item["id"])["status"], "unknown")
@@ -463,7 +466,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         with patch("starling.bot.time.time", return_value=1121):
             await self.bridge._drain_deliveries(self.app, "s-one")
         self.assertEqual(len(self.bot.messages), 1)
-        self.assertIn("не знает, дошло ли", self.bot.messages[0])
+        self.assertIn("Telegram не подтвердил доставку: «held answer»", self.bot.messages[0])
         self.assertEqual(self.bridge.state.delivery(delivery_id)["notice"], "sent")
 
     def outbox_file(self, event_id, filename, sequence):
@@ -535,7 +538,8 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(staged.exists(), "unknown document must remain recoverable")
         unknown = [item for item in self.bridge.state.deliveries("s-one") if item["status"] == "unknown"]
         self.assertEqual(len(unknown), 1)
-        self.assertEqual(sum("не знает, дошло ли" in text.lower() for text in self.bot.messages), 1)
+        self.assertEqual(sum("Telegram не подтвердил доставку: файл answer.txt" in text
+                             for text in self.bot.messages), 1)
 
     async def test_file_retry_revalidates_staging_path_after_symlink_swap(self):
         staged, _ = self.outbox_file(UUID, "queued.txt", 1)

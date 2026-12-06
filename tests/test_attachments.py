@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from test_attachment_queue import FakeBot as QueueBot, FakeStarling as QueueStarling
-from telegram.error import BadRequest, RetryAfter, TelegramError
+from telegram.error import BadRequest, RetryAfter, TelegramError, TimedOut
 
 from starling.bot import Bridge, _copy_local_telegram_file, _redact_secrets
 from starling.config import (
@@ -17,6 +17,7 @@ from starling.config import (
     Config,
     local_telegram_api_base,
 )
+from starling.delivery import BLOCKED_CARD_ATTEMPTS
 
 
 class FakeStarling:
@@ -797,14 +798,36 @@ class DurableAttachmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(item["status"] == "delivered"
                             for item in self.bridge.state.attachment_items()))
 
-    def problem(self, reason="поле ввода занято"):
+    def problem(self, reason="поле ввода занято", *, attempts=BLOCKED_CARD_ATTEMPTS):
         self.bridge.state.set_owner_chat(100)
         if not self.bridge.state.attachment_items():
             self.bridge.state.enqueue_attachment_text("s-one", "held message", telegram_message_id=1, now=1000)
-        delivery = self.bridge.state.prepare_attachment_delivery("s-one", force=True)
-        self.assertIsNotNone(delivery)
-        self.assertTrue(self.bridge.state.start_attachment_delivery(delivery["id"]))
-        self.bridge.state.finish_attachment_delivery(delivery["id"], reason, blocked=True)
+        for _ in range(attempts):
+            delivery = self.bridge.state.prepare_attachment_delivery("s-one", force=True)
+            self.assertIsNotNone(delivery)
+            self.assertTrue(self.bridge.state.start_attachment_delivery(delivery["id"]))
+            self.bridge.state.finish_attachment_delivery(delivery["id"], reason, blocked=True)
+
+    async def test_card_waits_for_consecutive_equal_failures_across_restart(self):
+        self.problem("first reason", attempts=2)
+        await self.bridge._update_attachment_summaries(self.bot)
+        self.assertFalse(self.bot.messages)
+        self.problem("new reason", attempts=2)
+        await self.bridge._update_attachment_summaries(self.bot)
+        self.assertFalse(self.bot.messages)
+        await self.restart()
+        self.problem("new reason", attempts=1)
+        await self.bridge._update_attachment_summaries(self.bot)
+        self.assertEqual(len(self.bot.messages), 1)
+        self.assertIn("new reason", self.bot.messages[0].text)
+        self.problem("first reason", attempts=1)
+        await self.bridge._update_attachment_summaries(self.bot)
+        self.assertFalse(self.bot.edits)
+        self.assertFalse(self.bot.deleted)
+        self.problem("first reason", attempts=2)
+        await self.bridge._update_attachment_summaries(self.bot)
+        self.assertEqual(len(self.bot.messages), 1)
+        self.assertEqual(len(self.bot.edits), 1)
 
     async def test_retry_after_coalesces_problem_card_across_restart(self):
         self.problem()
@@ -823,6 +846,22 @@ class DurableAttachmentTests(unittest.IsolatedAsyncioTestCase):
             await self.bridge._update_attachment_summaries(self.bot)
         self.assertEqual(len(self.bot.messages), 1)
         self.assertIn("поле ввода занято", self.bot.messages[0].text)
+
+    async def test_problem_card_accepted_before_timeout_is_not_reposted(self):
+        self.problem()
+        original = self.bot.send_message
+
+        async def response_lost(**kwargs):
+            await original(**kwargs)
+            raise TimedOut()
+
+        self.bot.send_message = response_lost
+        await self.bridge._update_attachment_summaries(self.bot)
+        await self.restart()
+        self.bot.send_message = original
+        self.problem(attempts=1)
+        await self.bridge._update_attachment_summaries(self.bot)
+        self.assertEqual(len(self.bot.messages), 1)
 
     async def test_edit_retry_after_coalesces_problem_reason_and_reuses_buttons(self):
         self.problem("first obstruction")

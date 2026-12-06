@@ -90,6 +90,45 @@ class LateAckAndCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.items()[0]["status"], "delivered")
         self.assertEqual(self.items()[1]["status"], "delivered")
 
+    def queued_compact_left_unknown(self, sent_at):
+        state = self.bridge.state
+        state.claim_attachment(
+            None, "s-one", "", "/compact",
+            '{"kind": "compact", "value": "", "command": "/compact"}',
+            file_id=None, kind="control",
+        )
+        delivery = state.prepare_attachment_delivery("s-one", force=True)
+        self.assertTrue(state.start_attachment_delivery(delivery["id"], now=sent_at))
+        # What the 5 s audit leaves when Claude writes the record after compacting.
+        state.finish_attachment_delivery(delivery["id"], "не подтверждено",
+                                         session_id="s-one", uncertain=True)
+        self.assertEqual(self.items()[0]["status"], "uncertain")
+
+    async def test_post_compact_settles_a_queued_compact_and_releases_the_queue(self):
+        self.queued_compact_left_unknown(sent_at=time.time() - 270)
+        await self.text(2, "скриншот следом")
+        await self.drain()
+        self.assertEqual(self.items()[1]["status"], "pending")  # held behind /compact
+        self.assertTrue(self.bridge._settle_compacted_controls("s-one", time.time()))
+        await self.drain()
+        self.assertEqual([item["status"] for item in self.items()], ["delivered", "delivered"])
+
+    async def test_post_compact_never_settles_a_text(self):
+        await self.text(1, "альбом")
+
+        async def unproven(session_id, text, *, delivery_id=None):
+            raise StarlingError("A previous exact delivery may have pasted without acceptance proof; refusing duplicate paste")
+
+        self.starling.send = unproven
+        await self.drain()
+        self.assertFalse(self.bridge._settle_compacted_controls("s-one", time.time()))
+        self.assertEqual(self.items()[0]["status"], "uncertain")
+
+    async def test_an_earlier_compaction_proves_nothing_for_a_later_compact(self):
+        self.queued_compact_left_unknown(sent_at=time.time())
+        self.assertFalse(self.bridge._settle_compacted_controls("s-one", time.time() - 3600))
+        self.assertEqual(self.items()[0]["status"], "uncertain")
+
     async def test_no_late_row_keeps_the_card(self):
         await self.text(1, "альбом")
 

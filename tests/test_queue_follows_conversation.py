@@ -61,6 +61,19 @@ class QueueFollowsConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.items()[0]["status"], "delivered")
         self.assertEqual([call[0] for call in self.starling.calls], ["s-new"])
 
+    async def test_resume_wakes_the_stopped_queue_before_its_timer(self):
+        self.starling.sessions = {"s-one": False}
+        await self.text(1, "ждёт возобновления")
+        await self.bridge._attachment_worker(self.application, "s-one")
+        self.assertIn("s-one", self.bridge.attachment_timers)
+        self.bridge._schedule_attachment_queue.reset_mock()
+        self.restart_as("s-new")
+        await self.bridge._refresh_live_owners()
+        self.bridge._wake_recovered_attachment_queues(self.application)
+        self.bridge._schedule_attachment_queue.assert_called_once_with(
+            self.application, session_id="s-one", wake=True,
+        )
+
     async def test_an_unrelated_live_session_never_receives_the_queue(self):
         self.starling.sessions = {"s-one": False, "s-two": True}
         await self.text(1, "только своей беседе")

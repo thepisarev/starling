@@ -553,7 +553,8 @@ class ControlResultTests(unittest.IsolatedAsyncioTestCase):
                 "claude": {"sessionId": "123e4567-e89b-42d3-a456-426614174000", "cwd": "/tmp/project", "status": "idle"},
             })
             info = await bridge._inspect_ready("s-one")
-            self.assertTrue(str(info["claude"]["transcript"]).endswith("123e4567-e89b-42d3-a456-426614174000.jsonl"))
+            self.assertTrue(info["active"])
+            self.assertFalse(info["claude"].get("transcript"))
             bridge.state.close()
 
 

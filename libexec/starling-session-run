@@ -34,8 +34,11 @@ chmod 700 "$socket_dir"
 rm -f "$socket_path"
 
 printf -v claude_command \
-    'exec env HOME=%q PATH=%q LANG=C.UTF-8 LC_ALL=C.UTF-8 COLORTERM=truecolor STARLING_SESSION_ID=%q STARLING_WORKDIR=%q STARLING_TELEGRAM_DATA_DIR=%q' \
-    "$HOME" "$PATH" "$session_id" "$workdir" "$HOME/.local/share/starling-telegram"
+    'exec env HOME=%q PATH=%q LANG=C.UTF-8 LC_ALL=C.UTF-8 COLORTERM=truecolor STARLING_SESSION_ID=%q STARLING_WORKDIR=%q' \
+    "$HOME" "$PATH" "$session_id" "$workdir"
+if [[ -n "${STARLING_TELEGRAM_DATA_DIR:-}" ]]; then
+    printf -v claude_command '%s %q' "$claude_command" "STARLING_TELEGRAM_DATA_DIR=$STARLING_TELEGRAM_DATA_DIR"
+fi
 if [[ -n "${host_client_variable:-}" ]]; then
     printf -v claude_command '%s %q' "$claude_command" "$host_client_variable=${!host_client_variable:-}"
 fi

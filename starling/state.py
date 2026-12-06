@@ -14,10 +14,18 @@ from contextlib import closing, contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
-from .delivery import LATE_ACK_SECONDS, QUEUED_REASON, delivery_signals
+from .delivery import BLOCKED_CARD_ATTEMPTS, LATE_ACK_SECONDS, QUEUED_REASON, delivery_signals
 from .transcript import AssistantFile, AssistantRecord, PendingTools
 
-from .i18n import tr
+from .i18n import CATALOGS, tr
+
+# How long a queued command waits for Claude's turn without a visible card.
+CLAUDE_WORKING_QUIET_SECONDS = 15 * 60
+# Pre-send refusals that only mean "Claude is mid-turn right now".
+CLAUDE_WORKING_REFUSALS = (
+    "bridge.control.busy", "bridge.control.pending_reply",
+    "bridge.control.state_changed", "bridge.control.tui_busy",
+)
 
 
 def _attachment_prompt(item: dict) -> str:
@@ -300,6 +308,7 @@ class StateStore:
                 "inbox_only": "INTEGER NOT NULL DEFAULT 0",
                 "download_status": "TEXT NOT NULL DEFAULT 'ready'",
                 "download_attempts": "INTEGER NOT NULL DEFAULT 0",
+                "same_error_attempts": "INTEGER NOT NULL DEFAULT 0",
                 "next_download_at": "REAL NOT NULL DEFAULT 0", "completed_at": "REAL",
                 "signal_chat_id": "INTEGER", "receipt_message_id": "INTEGER",
                 "signal_signature": "TEXT NOT NULL DEFAULT ''",
@@ -322,8 +331,11 @@ class StateStore:
             },
             "attachment_batches": {
                 "summary_uncertain_ids": "TEXT NOT NULL DEFAULT ''",
+                "summary_blocked_head": "INTEGER",
                 "summary_dirty": "INTEGER NOT NULL DEFAULT 1",
                 "summary_legacy_quiet": "INTEGER NOT NULL DEFAULT 0",
+                # ALTER gives all pre-rollout batches the quiet value.
+                "summary_stopped_quiet": "INTEGER NOT NULL DEFAULT 1",
                 "summary_revision": "INTEGER NOT NULL DEFAULT 0",
                 "next_summary_at": "REAL NOT NULL DEFAULT 0",
                 "pruned_received": "INTEGER NOT NULL DEFAULT 0",
@@ -1223,19 +1235,24 @@ class StateStore:
             "SELECT action,payload,expires_at,group_id FROM action_tokens WHERE token=?",
             (token,),
         ).fetchone()
-        if row is not None and row[0] in {
+        if row is None:
+            return None
+        if float(row[2]) < time.time():
+            # A short-lived button can share a group with longer-lived ones.
+            self._db.execute("DELETE FROM action_tokens WHERE token=?", (token,))
+            self._db.commit()
+            return None
+        if row[0] in {
             "attachment_retry", "attachment_reassign", "attachment_clear",
         }:
             # Summary buttons remain usable after an unchanged transient error.
             # Destructive confirmation tokens below are still single-use.
             pass
-        elif row is not None and row[3]:
+        elif row[3]:
             self._db.execute("DELETE FROM action_tokens WHERE group_id=?", (row[3],))
         else:
             self._db.execute("DELETE FROM action_tokens WHERE token=?", (token,))
         self._db.commit()
-        if row is None or float(row[2]) < time.time():
-            return None
         try:
             payload = json.loads(str(row[1]))
         except json.JSONDecodeError:
@@ -1447,8 +1464,8 @@ class StateStore:
             )
         else:
             cursor = self._db.execute(
-                "INSERT INTO attachment_batches(session_id,title,media_group_id,created_at,updated_at,closed) "
-                "VALUES(?,?,?,?,?,?)",
+                "INSERT INTO attachment_batches(session_id,title,media_group_id,created_at,updated_at,closed,summary_stopped_quiet) "
+                "VALUES(?,?,?,?,?,?,0)",
                 (session_id, self.session_title(session_id, title), media_group_id, current, current, int(kind in {"text", "control"})),
             )
             batch_id = int(cursor.lastrowid)
@@ -1615,20 +1632,64 @@ class StateStore:
             "SELECT DISTINCT session_id FROM attachment_queue INDEXED BY attachment_queue_active_idx "
             "WHERE status IN ('pending','blocked','inserting') AND removed=0")]
 
-    def attachment_queue_blocker(self, session_id: str) -> dict | None:
+    def attachment_queue_head(self, session_id: str) -> dict | None:
         rows = self._attachment_rows(
             "SELECT * FROM attachment_queue WHERE session_id=? AND status IN ('pending','blocked','inserting','uncertain') "
             "AND removed=0 ORDER BY queue_order,id LIMIT 1", (session_id,))
-        return rows[0] if rows and rows[0]["status"] == "uncertain" else None
+        return rows[0] if rows else None
+
+    def attachment_queue_blocker(self, session_id: str) -> dict | None:
+        head = self.attachment_queue_head(session_id)
+        return head if head and head["status"] == "uncertain" else None
+
+    def release_attachment_retry(self, session_id: str, item_id: int) -> bool:
+        """Advance only the proven retry of the same FIFO head."""
+        head = self.attachment_queue_head(session_id)
+        if (not head or head["id"] != item_id or head["status"] not in {"pending", "blocked"}
+                or not head["last_error"] or head["download_status"] != "ready"
+                or head["inbox_only"] or head["question_route"] is not None):
+            return False
+        if not head["delivery_id"]:
+            return True
+        with self._db:
+            return bool(self._db.execute(
+                "UPDATE attachment_deliveries SET next_attempt_at=0 "
+                "WHERE id=? AND session_id=? AND status='pending'",
+                (head["delivery_id"], session_id),
+            ).rowcount)
 
     def mark_attachment_session_unavailable(self, session_id: str) -> None:
         error = tr('session_unavailable_saved')
         with self._db:
+            # The generic queue trigger wakes legacy summaries on real
+            # changes. A periodic liveness check must preserve their silence.
+            quiet = self._db.execute(
+                "SELECT id,summary_dirty,summary_revision,next_summary_at FROM attachment_batches "
+                "WHERE summary_legacy_quiet=1 AND id IN "
+                "(SELECT batch_id FROM attachment_queue WHERE session_id=? AND removed=0 "
+                "AND status IN ('pending','blocked') AND COALESCE(last_error,'')!=?)",
+                (session_id, error),
+            ).fetchall()
             self._db.execute("UPDATE attachment_batches SET summary_dirty=1,summary_revision=summary_revision+1 "
                 "WHERE summary_legacy_quiet=0 AND id IN (SELECT batch_id FROM attachment_queue WHERE session_id=? AND status IN ('pending','blocked','inserting') "
                 "AND removed=0 AND COALESCE(last_error,'')!=?)", (session_id, error))
-            self._db.execute("UPDATE attachment_queue SET status='blocked',last_error=? WHERE session_id=? "
+            head = self.attachment_queue_head(session_id)
+            self._db.execute("UPDATE attachment_queue SET status='blocked',last_error=?,same_error_attempts=0 WHERE session_id=? "
                 "AND status IN ('pending','blocked') AND removed=0 AND COALESCE(last_error,'')!=?", (error, session_id, error))
+            if (head and head["status"] in {"pending", "blocked"}
+                    and (head["last_error"] != error or head["same_error_attempts"] < BLOCKED_CARD_ATTEMPTS)):
+                self._db.execute("UPDATE attachment_queue SET same_error_attempts=same_error_attempts+1 WHERE id=?", (head["id"],))
+                if head["last_error"] == error and head["same_error_attempts"] == BLOCKED_CARD_ATTEMPTS - 1:
+                    self._db.execute("UPDATE attachment_batches SET summary_dirty=1,"
+                                     "summary_revision=summary_revision+1,next_summary_at=0 "
+                                     "WHERE id=? AND summary_legacy_quiet=0 "
+                                     "AND (summary_stopped_quiet=0 OR summary_message_id IS NOT NULL)",
+                                     (head["batch_id"],))
+            self._db.executemany(
+                "UPDATE attachment_batches SET summary_legacy_quiet=1,summary_dirty=?,"
+                "summary_revision=?,next_summary_at=? WHERE id=? AND summary_legacy_quiet=0",
+                [(dirty, revision, deadline, batch_id) for batch_id, dirty, revision, deadline in quiet],
+            )
 
     def attachment_next_wake(self, session_id: str, now: float | None = None) -> float | None:
         """Earliest download or FIFO delivery deadline, using pending-only indexes."""
@@ -1647,12 +1708,8 @@ class StateStore:
         ).fetchone()[0]
         if download is not None:
             deadlines.append(max(current, float(download)))
-        rows = self._attachment_rows(
-            "SELECT * FROM attachment_queue WHERE session_id=? AND status IN ('pending','blocked','inserting','uncertain') "
-            "AND removed=0 ORDER BY queue_order,id LIMIT 1", (session_id,),
-        )
-        if rows and rows[0]["status"] in {"pending", "blocked"} and rows[0]["download_status"] == "ready" and not rows[0]["inbox_only"] and rows[0]["question_route"] is None:
-            item = rows[0]
+        item = self.attachment_queue_head(session_id)
+        if item and item["status"] in {"pending", "blocked"} and item["download_status"] == "ready" and not item["inbox_only"] and item["question_route"] is None:
             if item["delivery_id"]:
                 row = self._db.execute("SELECT next_attempt_at,status FROM attachment_deliveries WHERE id=?",
                                        (item["delivery_id"],)).fetchone()
@@ -1664,14 +1721,14 @@ class StateStore:
                                        (item["batch_id"],)).fetchone()
                 due = min(row[1] + 0.3, row[2] + 1.0) if row[0] and item["kind"] != "text" else current
                 deadlines.append(max(current, due))
-        elif rows and rows[0]["status"] == "uncertain" and rows[0]["delivery_id"]:
+        elif item and item["status"] == "uncertain" and item["delivery_id"]:
             # Only a send Claude Code queued settles by itself (its hook row
             # comes at the next tool boundary). Nothing else wakes a session
             # whose head is uncertain, so look for that row a while; any other
             # unknown outcome waits for the owner's decision, as before.
             sent = self._db.execute(
                 "SELECT COALESCE(sent_at,created_at),last_error FROM attachment_deliveries "
-                "WHERE id=? AND status='uncertain'", (rows[0]["delivery_id"],)).fetchone()
+                "WHERE id=? AND status='uncertain'", (item["delivery_id"],)).fetchone()
             # The pass that sees the window over turns it into a card itself.
             if sent and str(sent[1] or "").startswith(QUEUED_REASON):
                 deadlines.append(current + 5.0)
@@ -1719,7 +1776,7 @@ class StateStore:
                 return
             if error is None:
                 self._db.execute(
-                    "UPDATE attachment_queue SET caption=COALESCE(?,caption),download_status='ready',last_error=NULL,"
+                    "UPDATE attachment_queue SET caption=COALESCE(?,caption),download_status='ready',last_error=NULL,same_error_attempts=0,"
                     "status=CASE WHEN inbox_only=1 AND question_route IS NULL THEN 'stored' ELSE 'pending' END,"
                     "completed_at=CASE WHEN inbox_only=1 AND question_route IS NULL THEN ? ELSE completed_at END WHERE id=?",
                     (caption, current, item_id),
@@ -1732,9 +1789,10 @@ class StateStore:
             else:
                 delay = min(60.0, 0.5 * 2 ** min(max(row["download_attempts"] - 1, 0), 7))
                 self._db.execute(
-                    "UPDATE attachment_queue SET status=?,last_error=?,next_download_at=? "
+                    "UPDATE attachment_queue SET status=?,last_error=?,next_download_at=?,"
+                    "same_error_attempts=CASE WHEN last_error=? THEN same_error_attempts+1 ELSE 1 END "
                     "WHERE id=? AND status IN ('pending','blocked') AND removed=0",
-                    ("blocked" if row["download_attempts"] >= 8 else "pending", error, current + max(delay, retry_after), item_id),
+                    ("blocked" if row["download_attempts"] >= 8 else "pending", error, current + max(delay, retry_after), error, item_id),
                 )
             self._db.execute("UPDATE attachment_batches SET summary_dirty=1,summary_revision=summary_revision+1 WHERE id=?", (row["batch_id"],))
 
@@ -1801,6 +1859,14 @@ class StateStore:
                 "UPDATE attachment_batches SET summary_dirty=1,next_summary_at=MAX(next_summary_at,?) WHERE id=?",
                 (until, batch_id),
             )
+
+    def claim_attachment_blocked_notice(self, batch_id: int, item_id: int | None) -> bool:
+        """Reserve a new retry card before an HTTP response can be lost."""
+        with self._db:
+            return bool(self._db.execute(
+                "UPDATE attachment_batches SET summary_blocked_head=? WHERE id=? AND summary_blocked_head IS NOT ?",
+                (item_id, batch_id, item_id),
+            ).rowcount)
 
     def prune_attachment_history(self, *, now: float | None = None, retention_days: int = 7) -> None:
         current = time.time() if now is None else now
@@ -1990,7 +2056,7 @@ class StateStore:
         current = time.time() if now is None else now
         with self._db:
             delivery = self._db.execute(
-                "SELECT status,attempts FROM attachment_deliveries WHERE id=?", (delivery_id,),
+                "SELECT status,attempts,created_at FROM attachment_deliveries WHERE id=?", (delivery_id,),
             ).fetchone()
             if delivery is None or delivery[0] != "pending":
                 return
@@ -2006,26 +2072,36 @@ class StateStore:
                 "session changed during",
                 "сессия изменилась во время проверки",
             ))
-            blocked = blocked or (bool(error) and attempts >= 8)
+            # Claude working is the normal wait for a queued command, not a
+            # failure: it is retried soon after the turn ends, without a card.
+            # A wait longer than CLAUDE_WORKING_QUIET_SECONDS gets the card with
+            # its reason (retries go on): a stuck "busy" must not hide forever.
+            turn_wait = not owner_wait and any(
+                CATALOGS[language][key].casefold() in (error or "").casefold()
+                for language in CATALOGS for key in CLAUDE_WORKING_REFUSALS
+            )
+            quiet_turn_wait = turn_wait and current - float(delivery[2] or current) < CLAUDE_WORKING_QUIET_SECONDS
+            blocked = blocked or (bool(error) and attempts >= 8 and not quiet_turn_wait)
             outcome = ("uncertain" if uncertain else "failed" if permanent else
                        "delivered" if error is None else "blocked" if blocked else "pending")
             card_changed = self._db.execute("SELECT 1 FROM attachment_queue WHERE delivery_id=? "
                 "AND (status NOT IN ('inserting',?) OR COALESCE(last_error,'')!=COALESCE(?,'')) LIMIT 1",
-                (delivery_id,outcome,error)).fetchone() is not None
+                (delivery_id, outcome, error)).fetchone() is not None
             owner = " AND session_id=?" if session_id is not None and outcome == "delivered" else ""
             expected = "status='inserting'" if outcome == "delivered" else "status IN ('pending','blocked','inserting')"
             changed = self._db.execute(
                 "UPDATE attachment_queue SET status=?,last_error=?,attempts=MAX(attempts,?),"
+                "same_error_attempts=CASE WHEN ? IS NULL THEN 0 WHEN last_error=? THEN same_error_attempts+1 ELSE 1 END,"
                 "delivered_at=CASE WHEN ?='delivered' THEN ? ELSE delivered_at END,"
                 "completed_at=CASE WHEN ? IN ('delivered','failed') THEN ? ELSE completed_at END "
                 "WHERE delivery_id=? AND " + expected + " AND removed=0" + owner,
-                (outcome, error, attempts, outcome, current, outcome, current, delivery_id) +
+                (outcome, error, attempts, error, error, outcome, current, outcome, current, delivery_id) +
                 ((session_id,) if owner else ()),
             )
             if not changed.rowcount:
                 return
             terminal = outcome in {"uncertain", "failed", "delivered"}
-            delay = min(3.0 if owner_wait else 60.0, retry_delay * 2 ** min(max(attempts - 1, 0), 7))
+            delay = min(3.0 if owner_wait else 10.0 if turn_wait else 60.0, retry_delay * 2 ** min(max(attempts - 1, 0), 7))
             self._db.execute(
                 "UPDATE attachment_deliveries SET status=?,last_error=?,next_attempt_at=?,attempts=? "
                 "WHERE id=? AND status='pending'",
@@ -2120,7 +2196,9 @@ class StateStore:
             self._db.execute("UPDATE attachment_deliveries SET next_attempt_at=0 WHERE session_id=? AND status='pending'", (session_id,))
             self._db.execute("UPDATE attachment_queue SET delivery_id=NULL WHERE session_id=? AND status='failed' "
                              "AND delivery_id IN (SELECT id FROM attachment_deliveries WHERE status='failed')", (session_id,))
-            self._db.execute("UPDATE attachment_queue SET next_download_at=0,status='pending',last_error=NULL "
+            self._db.execute("UPDATE attachment_queue SET next_download_at=0,status='pending',"
+                             "last_error=CASE WHEN status='failed' THEN NULL ELSE last_error END,"
+                             "same_error_attempts=CASE WHEN status='failed' THEN 0 ELSE same_error_attempts END "
                              "WHERE session_id=? AND status IN ('pending','blocked','failed') AND removed=0", (session_id,))
             self._db.execute("UPDATE attachment_batches SET summary_legacy_quiet=0,summary_dirty=1,summary_revision=summary_revision+1 "
                              "WHERE session_id=?", (session_id,))

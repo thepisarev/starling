@@ -44,20 +44,25 @@ class DeliverySignalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.items()[0]['status'], 'delivered')
         self.assertEqual(len(self.bot.messages), 1)
 
-    async def test_modal_card_is_immediate_has_screen_and_disappears(self):
+    async def test_modal_card_after_repeated_refusal_has_screen_and_disappears(self):
         await self.admit_text()
         self.starling.capture = AsyncMock(return_value='Teach auto mode about your environment?\n1. Yes\n2. Not now')
-        self.starling.failures = 1
-        await self.drain()
+        self.starling.failures = 3
+        for at in (1004, 1007):
+            await self.drain(at)
+            self.assertFalse(any(m.reply_markup for m in self.bot.messages))
+            self.assertEqual(self.bot.reactions[-1], (1, []))
+        await self.drain(1010)
         cards = [m for m in self.bot.messages if m.reply_markup]
         self.assertEqual(len(cards), 1)
         self.assertIn('Teach auto mode', cards[0].text)
         self.assertNotIn('Дошлю сам', cards[0].text)
         self.assertNotEqual(self.bot.reactions[-1][1], '👀')
-        await self.drain(1010, force=True)
+        await self.drain(1013)
         self.assertEqual(self.items()[0]['status'], 'delivered')
         self.assertIn(cards[0].message_id, self.bot.deleted)
-        self.assertEqual(len(self.starling.calls), 2)
+        self.assertEqual(len(self.starling.calls), 4)
+        self.starling.capture.assert_awaited_once_with('s-one', lines=120)
 
     async def test_clear_queue_removes_pending_eyes(self):
         await self.admit_text()
@@ -81,10 +86,14 @@ class DeliverySignalTests(unittest.IsolatedAsyncioTestCase):
         await self.drain()
         self.assertEqual(self.items()[0]['status'], 'blocked')
         self.assertEqual(self.bot.reactions[-1], (1, []))
+        self.assertFalse(any(m.reply_markup for m in self.bot.messages))
+        await self.drain(1010)
+        self.assertFalse(any(m.reply_markup for m in self.bot.messages))
+        await self.drain(1016)
         cards = [m for m in self.bot.messages if m.reply_markup]
         self.assertEqual(len(cards), 1)
         self.assertIn('остановлена', cards[0].text)
-        await self.drain(1010)
+        await self.drain(1022)
         self.assertEqual(len([m for m in self.bot.messages if m.reply_markup]), 1)
         self.assertEqual(self.starling.calls, [])
 
@@ -117,13 +126,32 @@ class DeliverySignalTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_hanging_capture_does_not_delay_problem_card(self):
         await self.admit_text()
+        cancelled = asyncio.Event()
+
         async def hanging_capture(*args, **kwargs):
-            await asyncio.Event().wait()
-        self.starling.capture = hanging_capture
-        self.starling.failures = 1
-        await asyncio.wait_for(self.drain(), timeout=1.2)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        self.starling.capture = AsyncMock(side_effect=hanging_capture)
+        self.starling.failures = 3
+        wait_for = asyncio.wait_for
+
+        async def quick_capture_timeout(awaitable, timeout):
+            self.assertEqual(timeout, 0.5)
+            return await wait_for(awaitable, timeout=0.01)
+
+        with patch('starling.bot.asyncio.wait_for', side_effect=quick_capture_timeout):
+            await wait_for(self.drain(), timeout=1.2)
+        self.assertTrue(cancelled.is_set())
+        self.assertFalse(any(m.reply_markup for m in self.bot.messages))
+        await self.drain(1007)
+        self.assertFalse(any(m.reply_markup for m in self.bot.messages))
+        await self.drain(1010)
         self.assertEqual(self.items()[0]['status'], 'blocked')
         cards = [m for m in self.bot.messages if m.reply_markup]
         self.assertEqual(len(cards), 1)
         self.assertIn('Снимок экрана недоступен', cards[0].text)
         self.assertNotIn('Дошлю сам', cards[0].text)
+        self.starling.capture.assert_awaited_once_with('s-one', lines=120)

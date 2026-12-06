@@ -3,6 +3,8 @@ from dataclasses import dataclass
 
 from .i18n import tr
 
+BLOCKED_CARD_ATTEMPTS = 3
+
 # A paste Claude Code took into its own queue while busy. Its hook row comes at
 # the next tool boundary, after the acknowledgment window: that is "queued", not
 # an unknown outcome, until the hook settles it or this many seconds pass.

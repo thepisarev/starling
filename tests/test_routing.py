@@ -335,7 +335,9 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
             message = FakeMessage()
             update = SimpleNamespace(effective_message=message)
 
-            await bridge._start_path(update, root, "project")
+            workspace = bridge.config.workspaces_dir
+            workspace.mkdir()
+            await bridge._start_path(update, workspace, "project")
 
             self.assertEqual(bridge.state.active_session(), "s-existing")
             self.assertIn("Не удалось запустить", message.replies[-1])

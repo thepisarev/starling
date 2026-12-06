@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import tempfile
 import time
@@ -16,6 +17,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from telegram.error import TelegramError
 
 from starling.bot import Bridge, _install_secret_log_redaction
+from starling.history import encoded_project_dir
 import test_routing
 from test_routing import FakeMessage
 from test_attachment_queue import FakeBot
@@ -26,6 +28,8 @@ class CommandRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.root = Path(self.directory.name)
         self.bridge = Bridge(test_routing.RoutingTests.config(self.root))
+        self.workspace = self.bridge.config.workspaces_dir
+        self.workspace.mkdir()
         self.message = FakeMessage()
         self.message.message_id = 100
         self.message.chat = SimpleNamespace(send_action=AsyncMock())
@@ -46,6 +50,7 @@ class CommandRoutingTests(unittest.IsolatedAsyncioTestCase):
             inspect=AsyncMock(return_value=self.session),
             new_session=AsyncMock(return_value=self.session),
             rename=AsyncMock(), interrupt=AsyncMock(), stop=AsyncMock(), send=AsyncMock(),
+            capture=AsyncMock(return_value="❯ "),
             list_sessions=AsyncMock(return_value=[self.session]),
         )
 
@@ -64,6 +69,68 @@ class CommandRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.state.set_pending_question(payload)
         return payload
 
+    async def test_new_session_from_workspace_root_picker(self):
+        (self.workspace / "sample-app").mkdir()
+        await self.bridge.new(self.update, SimpleNamespace(args=[]))
+
+        buttons = [row[0] for row in self.message.reply_markups[-1].inline_keyboard]
+        self.assertTrue(any("sample-app" in button.text for button in buttons))
+        roots = [button for button in buttons if "~/workspaces" in button.text]
+        self.assertEqual(len(roots), 1)
+        root = roots[0]
+        action = self.bridge.state.consume_action(root.callback_data.removeprefix("action:"))
+        await self.bridge._run_action(self.update, *action)
+
+        self.assertEqual(self.bridge.starling.new_session.await_args.args[0], str(self.workspace.resolve()))
+        self.assertIsNone(self.bridge.starling.new_session.await_args.kwargs["resume_uuid"])
+
+    async def test_resume_workspace_root_history(self):
+        session_uuid = "123e4567-e89b-42d3-a456-426614174000"
+        encoded = encoded_project_dir(self.bridge.config.claude_projects_dir, self.workspace.resolve())
+        encoded.mkdir(parents=True)
+        (encoded / f"{session_uuid}.jsonl").write_text(
+            json.dumps({"type": "user", "message": {"content": "Root dialogue"}}) + "\n",
+            encoding="utf-8",
+        )
+        await self.bridge.resume(self.update, SimpleNamespace(args=[]))
+        self.assertIn("Root dialogue", self.message.replies[-1])
+
+        for expected in ("resume_project", "resume"):
+            button = self.message.reply_markups[-1].inline_keyboard[0][0]
+            action = self.bridge.state.consume_action(button.callback_data.removeprefix("action:"))
+            self.assertEqual(action[0], expected)
+            await self.bridge._run_action(self.update, *action)
+        self.assertEqual(self.bridge.starling.new_session.await_args.args[0], str(self.workspace.resolve()))
+        self.assertEqual(self.bridge.starling.new_session.await_args.kwargs["resume_uuid"], session_uuid)
+
+    async def test_resume_keeps_worktree_session_cwd(self):
+        worktree = self.root / "worktrees" / "sample-app" / "s-test"
+        worktree.mkdir(parents=True)
+        session_uuid = "123e4567-e89b-42d3-a456-426614174000"
+        await self.bridge._run_action(
+            self.update,
+            "resume",
+            {"path": str(worktree), "uuid": session_uuid},
+        )
+        self.assertEqual(self.bridge.starling.new_session.await_args.args[0], str(worktree.resolve()))
+        self.assertEqual(self.bridge.starling.new_session.await_args.kwargs["resume_uuid"], session_uuid)
+
+    async def test_launch_rejects_sibling_paths_and_symlinks_outside_roots(self):
+        sibling = self.root / "workspaces-other"
+        sibling.mkdir()
+        alias = self.workspace / "external"
+        alias.symlink_to(sibling, target_is_directory=True)
+
+        await self.bridge.projects(self.update, None)
+        buttons = self.message.reply_markups[-1].inline_keyboard
+        self.assertFalse(any("external" in row[0].text for row in buttons))
+        await self.bridge._run_action(
+            self.update,
+            "resume",
+            {"path": str(alias), "uuid": "123e4567-e89b-42d3-a456-426614174000"},
+        )
+        self.bridge.starling.new_session.assert_not_awaited()
+
     async def test_session_command_messages_remember_reply_recipient(self):
         for command, args in (("rename", ["Renamed"]), ("stop", []),
                               ("interrupt", []), ("status", []),
@@ -73,13 +140,13 @@ class CommandRoutingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.bridge.state.route_for_message(len(self.message.replies)), "s-a")
         await self.bridge._connect_live_session(self.update, self.session)
         self.assertEqual(self.bridge.state.route_for_message(len(self.message.replies)), "s-a")
-        await self.bridge._start_path(self.update, self.root, "project")
+        await self.bridge._start_path(self.update, self.workspace, "project")
         self.assertEqual(self.bridge.state.route_for_message(len(self.message.replies)), "s-a")
 
     async def test_stopped_new_session_is_not_advertised_or_selected(self):
         self.bridge.starling.new_session.return_value = {"id": "s-dead"}
         self.bridge.starling.inspect.return_value = {"id": "s-dead", "active": False}
-        await self.bridge._start_path(self.update, self.root, "project")
+        await self.bridge._start_path(self.update, self.workspace, "project")
         self.assertEqual(self.bridge.state.active_session(), "s-a")
         self.assertIn("Не удалось запустить", self.message.replies[-1])
 

@@ -393,8 +393,9 @@ class MultiBatchBridge(unittest.IsolatedAsyncioTestCase):
                 continue
             message = next(m for m in self.bot.messages if m.message_id == batch["summary_message_id"])
             choices = [b for row in message.reply_markup.inline_keyboard for b in row]
-            self.assertEqual([b.text for b in choices], ["Дослать заново", "Уже дошло", "Убрать"])
-            buttons.append(choices)
+            self.assertEqual([b.text for b in choices],
+                             ["Дослать заново", "Уже дошло", "Убрать", "Почему не уходит?"])
+            buttons.append(message.reply_markup.inline_keyboard[0])
         self.assertEqual(len(buttons), 1)
         await self.receive(4, at=1005)
         await self.drain(1008)

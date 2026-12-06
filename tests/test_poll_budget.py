@@ -1,13 +1,14 @@
 """Bound expensive polls without delaying work or losing ownership evidence."""
 import asyncio
 import json
-import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+
+from telegram.error import TimedOut
 
 from starling.bot import Bridge
 from starling.starling import StarlingClient, StarlingError
@@ -262,14 +263,22 @@ class PollBudgetTests(unittest.IsolatedAsyncioTestCase):
     async def test_alert_send_failure_retries_despite_equal_screen(self):
         self.bridge._set_live_owners([self.info])
         self.bridge.starling.inspect.return_value = {'tui': {'class': 'resume-choice', 'hint': 'continue'}}
-        self.bridge._send_resume_choice = AsyncMock(side_effect=RuntimeError('failed send'))
-        with self.assertRaises(RuntimeError):
+        self.bridge._send_resume_choice = AsyncMock(side_effect=TimedOut('failed send'))
+        with patch('starling.bot.time.monotonic', return_value=100):
             await self.bridge._watch_tui_gates(self.app, [self.info])
-        self.assertIn('s-one', self.bridge.tui_gate_requested)
+        retry_at = 100 + self.bridge.TUI_GATE_INTERVAL
+        self.assertEqual(self.bridge.tui_gate_retry_at['s-one'], retry_at)
+        self.assertFalse(self.bridge.state.get_setting('tui_alert:s-one'))
         self.bridge._send_resume_choice.side_effect = None
-        await self.bridge._watch_tui_gates(self.app, [self.info])
+        with patch('starling.bot.time.monotonic', return_value=retry_at - 1):
+            await self.bridge._watch_tui_gates(self.app, [self.info])
+        self.bridge._send_resume_choice.assert_awaited_once()
+        with patch('starling.bot.time.monotonic', return_value=retry_at):
+            await self.bridge._watch_tui_gates(self.app, [self.info])
         self.assertEqual(self.bridge.starling.inspect.await_count, 2)
         self.assertEqual(self.bridge._send_resume_choice.await_count, 2)
+        self.assertNotIn('s-one', self.bridge.tui_gate_retry_at)
+        self.assertEqual(self.bridge.state.get_setting('tui_alert:s-one'), 'resume-choice:continue')
 
     async def test_expired_card_ignores_equal_hash(self):
         self.bridge._set_live_owners([self.info])
@@ -421,12 +430,16 @@ class PollBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.bridge._watch_phase_needed('_watch_once', sessions))
 
     async def test_same_size_rewrite_with_restored_mtime_is_not_skipped(self):
-        self.path.write_text('old')
-        stamp = self.path.stat()
-        previous = self.bridge._transcript_work_signature([self.info])
-        self.path.write_text('new')
-        os.utime(self.path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-        self.assertNotEqual(previous, self.bridge._transcript_work_signature([self.info]))
+        # Equal device, inode, size and mtime model a same-size rewrite with
+        # restored mtime. Supply ctime independently of filesystem granularity.
+        unchanged = dict(st_dev=1, st_ino=2, st_size=3, st_mtime_ns=4)
+        before = SimpleNamespace(**unchanged, st_ctime_ns=5)
+        after = SimpleNamespace(**unchanged, st_ctime_ns=6)
+        sessions = [self.info]
+        with patch.object(Path, 'stat', autospec=True, side_effect=[before, after]) as stat:
+            previous = self.bridge._transcript_work_signature(sessions)
+            self.assertNotEqual(previous, self.bridge._transcript_work_signature(sessions))
+        self.assertEqual([args for args, _ in stat.call_args_list], [(self.path,), (self.path,)])
 
     async def test_final_dirty_attachment_summary_remains_retryable(self):
         self.bridge.attachment_prune_at = time.time() + 3600

@@ -14,6 +14,7 @@ from telegram.error import NetworkError, TimedOut
 
 from starling.bot import Bridge
 from starling.config import Config
+from starling.i18n import tr
 from starling.starling import StarlingClient, StarlingControlNotSent
 from test_attachment_queue import FakeBot
 
@@ -110,6 +111,10 @@ class ControlQuestionRetryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pre_paste_refusal_is_retryable_before_telegram_notice(self):
         delivery = self.control_delivery()
+        for _ in range(2):
+            self.bridge.state.defer_control_delivery(
+                delivery["id"], tr("bridge.control.retry_when_free"), blocked=True,
+            )
 
         async def notify(**kwargs):
             retry = self.bridge.state.prepare_attachment_delivery("s-one", force=True)

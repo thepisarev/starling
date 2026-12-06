@@ -26,6 +26,8 @@ EN = {
     "bridge.audit.value_mismatch": "Recorded slash command has a different value. Status unknown. Check /context.",
     "bridge.audit.wrong_model": "recorded /model refers to a different model. Selection ignored",
     "bridge.capture.empty": "Terminal is empty.",
+    "bridge.screen.refresh": "🔄 Refresh",
+    "bridge.screen.close": "Close",
     "bridge.capture.failed": "Couldn't read terminal: {exc}",
     "bridge.card.truncated": (
         "\n"
@@ -34,8 +36,8 @@ EN = {
     "bridge.compact.too_long": "Compaction instructions exceed 3,000 characters.",
     "bridge.context.no_data": "Claude hasn't sent status line data yet. Send a message to the session or try /context in a few seconds.",
     "bridge.control.already_accepted": "Command already accepted. See /queue for status.",
-    "bridge.control.busy": "Claude is working. Wait for the reply or use /interrupt.",
-    "bridge.control.check_context": "Command result unconfirmed. Check /context or /capture.",
+    "bridge.control.busy": "Claude is working. Wait for the reply or use /x.",
+    "bridge.control.check_context": "Command result unconfirmed. Check /context or /cap.",
     "bridge.control.compacting": "Compaction already in progress.",
     "bridge.control.confirm_failed": "Couldn't confirm /{kind}: {detail}",
     "bridge.control.cursor_failed": "Couldn't return to the input field: {exc}",
@@ -103,9 +105,8 @@ EN = {
         "/model [model] — show or change the model\n"
         "/effort [level] — show or change effort\n"
         "/compact [instructions] — compact context\n"
-        "/interrupt — interrupt the current turn\n"
-        "/capture — show recent terminal output\n"
-        "/keys — send Enter, arrows, Esc, Tab, or 1–9\n"
+        "/x or /esc — interrupt the current turn (Esc)\n"
+        "/cap — terminal screen with keys (also /capture, /keys)\n"
         "/file PATH — download a workspace file\n"
         "/inbox — collect files without starting a turn\n"
         "/queue — view queued attachments and retry delivery\n"
@@ -166,7 +167,7 @@ EN = {
     "bridge.inbox.usage": "Usage: /inbox · /inbox on · /inbox off · /inbox send",
     "bridge.keys.overview": (
         "Terminal controls → {title}\n"
-        "Each tap sends one key. Use /capture to check the screen first."
+        "Each tap sends one key. Use /cap to check the screen first."
     ),
     "bridge.keys.unavailable": "Controls unavailable: {exc}",
     "bridge.mcp.answered": "Answer sent to the MCP server.",
@@ -233,6 +234,7 @@ EN = {
     "bridge.permission.retry_queued": "This exact action is allowed once in the next 15 minutes. Retry instructions queued for Claude.",
     "bridge.project.folder_gone": "The folder for project “{project}” no longer exists.",
     "bridge.project.missing": "Project “{project}” wasn't found. Open /projects.",
+    "bridge.project.outside_workspace": "Choose a folder in ~/workspaces or ~/worktrees.",
     "bridge.quarantine.attachment": "[attachment]",
     "bridge.quarantine.card": (
         "⚠️ Message #{update_id} was quarantined after repeated failures.\n"
@@ -275,6 +277,30 @@ EN = {
     "bridge.question.unmatched": "Couldn't match this reply to a current question or session. Reply to the latest card.",
     "bridge.question.unrecognized": "Couldn't recognize that answer.",
     "bridge.question.which": "Which question are you answering? Pending: {titles}. Reply to the relevant question card.",
+    "bridge.queue.why": "Why isn’t it sending?",
+    "bridge.queue.diagnostic.session": "Queue for {title}",
+    "bridge.queue.diagnostic.incoming": "To Claude: {count} waiting since {since}.\n{reason}",
+    "bridge.queue.diagnostic.outgoing": "To Telegram: {count} waiting since {since}.\n{reason}",
+    "bridge.queue.diagnostic.empty": "This session’s queue is empty.",
+    "bridge.queue.diagnostic.probe_button": "Try sending",
+    "bridge.queue.diagnostic.clear_button": "Remove from queue",
+    "bridge.queue.diagnostic.probe_started": "The bridge will try the current queue again.",
+    "bridge.queue.diagnostic.changed": "The queue has changed. Check /status or /queue again.",
+    "bridge.queue.diagnostic.composer": "Claude is waiting for input or has an open dialog. Close the dialog or clear the draft in the terminal, then try sending.",
+    "bridge.queue.diagnostic.journal": "The bridge is waiting for Claude’s journal so it can verify delivery.",
+    "bridge.queue.diagnostic.uncertain": "Claude may have accepted the first message. Check the terminal before resending. Open /queue to confirm that it arrived.",
+    "bridge.queue.diagnostic.claude_queued": "Claude has queued the first message itself. The bridge is waiting for confirmation.",
+    "bridge.queue.diagnostic.inserting": "The bridge is waiting for confirmation from Claude.",
+    "bridge.queue.diagnostic.failed": "The bridge could not deliver a message. {reason}",
+    "bridge.queue.diagnostic.no_recipient": "The bridge is waiting to identify the session for the reply.",
+    "bridge.queue.diagnostic.stopped": "The session is stopped or unavailable. Use /resume to reopen the conversation.",
+    "bridge.queue.diagnostic.inbox": "Inbox mode is holding these messages. Use /inbox to manage them.",
+    "bridge.queue.diagnostic.question": "The bridge is still applying the answer to Claude’s question.",
+    "bridge.queue.diagnostic.download": "Waiting for the first attachment or its transcription.",
+    "bridge.queue.diagnostic.pending": "Waiting for the next delivery attempt.",
+    "bridge.queue.diagnostic.outgoing_paused": "The bridge paused delivery to Telegram after detecting a flood. Use /resume to resume delivery.",
+    "bridge.queue.diagnostic.outgoing_unknown": "Telegram did not confirm receipt. Check the chat before retrying.",
+    "bridge.queue.diagnostic.outgoing_failed": "The bridge could not send a file to Telegram.",
     "bridge.queue.already_empty": "Queue is already empty.",
     "bridge.queue.bridge_off": "Bridge is off. Message queued.",
     "bridge.queue.clear_button": "Clear queue",
@@ -313,7 +339,7 @@ EN = {
     "bridge.resume.invalid": "Invalid resume option.",
     "bridge.resume.new": "New conversation started. Waiting message sent.",
     "bridge.resume.summary": "Continuing from the session summary.",
-    "bridge.screen.unavailable": "Screen preview unavailable. Use /capture.",
+    "bridge.screen.unavailable": "Screen preview unavailable. Use /cap.",
     "bridge.session.already_stopped": "session already stopped",
     "bridge.session.deselected": "Session is already deselected.",
     "bridge.session.error": "Error: {exc}",
@@ -370,6 +396,8 @@ RU = {
     "bridge.audit.value_mismatch": "Записанная slash-команда содержит другое значение; состояние неизвестно, смотри /context.",
     "bridge.audit.wrong_model": "записанная /model относится к другой модели; нажатие не засчитано",
     "bridge.capture.empty": "Терминал пуст.",
+    "bridge.screen.refresh": "🔄 Обновить",
+    "bridge.screen.close": "Закрыть",
     "bridge.capture.failed": "Не удалось прочитать терминал: {exc}",
     "bridge.card.truncated": (
         "\n"
@@ -378,8 +406,8 @@ RU = {
     "bridge.compact.too_long": "Инструкция для компакции длиннее 3000 символов.",
     "bridge.context.no_data": "Claude ещё не передал данные statusline. Отправь сообщение в сессию или повтори /context через несколько секунд.",
     "bridge.control.already_accepted": "Эта команда уже принята. Состояние — /queue.",
-    "bridge.control.busy": "Claude сейчас работает. Дождись ответа или используй /interrupt.",
-    "bridge.control.check_context": "Результат команды не подтверждён; проверь /context или /capture.",
+    "bridge.control.busy": "Claude сейчас работает. Дождись ответа или используй /x.",
+    "bridge.control.check_context": "Результат команды не подтверждён; проверь /context или /cap.",
     "bridge.control.compacting": "В этой сессии уже идёт компакция.",
     "bridge.control.confirm_failed": "Не удалось подтвердить /{kind}: {detail}",
     "bridge.control.cursor_failed": "Не удалось вернуть курсор: {exc}",
@@ -447,9 +475,8 @@ RU = {
         "/model [модель] — посмотреть или сменить модель\n"
         "/effort [уровень] — посмотреть или сменить effort\n"
         "/compact [инструкции] — сжать контекст\n"
-        "/interrupt — прервать текущий ход\n"
-        "/capture — последние строки терминала\n"
-        "/keys — аварийные клавиши Enter, стрелки, Esc, Tab и 1–9\n"
+        "/x или /esc — прервать текущий ход (Esc)\n"
+        "/cap — экран терминала с клавишами (то же: /capture, /keys)\n"
         "/file путь — скачать файл из рабочей папки\n"
         "/inbox — складывать файлы в папку без хода Claude\n"
         "/queue — очередь вложений и повтор доставки\n"
@@ -577,6 +604,7 @@ RU = {
     "bridge.permission.retry_queued": "Разрешение на точное действие выдано на 15 минут (один раз). Подсказка повтора сохранена в очереди Claude.",
     "bridge.project.folder_gone": "Каталог проекта «{project}» больше не существует.",
     "bridge.project.missing": "Проект «{project}» не найден. Открой /projects.",
+    "bridge.project.outside_workspace": "Выбери папку в ~/workspaces или ~/worktrees.",
     "bridge.quarantine.attachment": "[вложение]",
     "bridge.quarantine.card": (
         "⚠️ Сообщение #{update_id} сохранено в карантине после повторяющейся ошибки.\n"
@@ -619,6 +647,30 @@ RU = {
     "bridge.question.unmatched": "Не удалось связать Reply с актуальным вопросом или сессией. Ответь на актуальную карточку.",
     "bridge.question.unrecognized": "Не удалось распознать ответ.",
     "bridge.question.which": "Какому вопросу ответить? Ждут: {titles}. Пришли ответ через Reply на нужную карточку вопроса.",
+    "bridge.queue.why": "Почему не уходит?",
+    "bridge.queue.diagnostic.session": "Очередь сессии «{title}»",
+    "bridge.queue.diagnostic.incoming": "В Claude ждут сообщения: {count}, с {since}.\n{reason}",
+    "bridge.queue.diagnostic.outgoing": "В Telegram ждут ответы: {count}, с {since}.\n{reason}",
+    "bridge.queue.diagnostic.empty": "В этой сессии очередь пуста.",
+    "bridge.queue.diagnostic.probe_button": "Отправить пробное",
+    "bridge.queue.diagnostic.clear_button": "Снять с очереди",
+    "bridge.queue.diagnostic.probe_started": "Мост повторит попытку отправки из текущей очереди.",
+    "bridge.queue.diagnostic.changed": "Очередь изменилась. Проверь /status или /queue ещё раз.",
+    "bridge.queue.diagnostic.composer": "Claude ждёт ввода или открыл диалог. Закрой диалог или очисти черновик в терминале и повтори отправку.",
+    "bridge.queue.diagnostic.journal": "Мост ждёт журнал Claude, чтобы подтвердить доставку.",
+    "bridge.queue.diagnostic.uncertain": "Первое сообщение могло дойти до Claude. Проверь терминал перед повторной отправкой. Подтвердить доставку можно через /queue.",
+    "bridge.queue.diagnostic.claude_queued": "Claude поставил первое сообщение в свою очередь. Мост ждёт подтверждения.",
+    "bridge.queue.diagnostic.inserting": "Мост ждёт подтверждения от Claude.",
+    "bridge.queue.diagnostic.failed": "Мост не смог доставить сообщение. {reason}",
+    "bridge.queue.diagnostic.no_recipient": "Мост пока не знает, в какую сессию направить ответ.",
+    "bridge.queue.diagnostic.stopped": "Сессия остановлена или недоступна. Продолжить разговор можно через /resume.",
+    "bridge.queue.diagnostic.inbox": "Сообщения ждут в режиме входящих. Управление через /inbox.",
+    "bridge.queue.diagnostic.question": "Мост ещё передаёт Claude ответ на его вопрос.",
+    "bridge.queue.diagnostic.download": "Мост ждёт первое вложение или его расшифровку.",
+    "bridge.queue.diagnostic.pending": "В очереди до следующей попытки отправки.",
+    "bridge.queue.diagnostic.outgoing_paused": "Мост остановил доставку в Telegram из-за потока сообщений. Возобновить можно через /resume.",
+    "bridge.queue.diagnostic.outgoing_unknown": "Telegram не подтвердил доставку. Перед повтором проверь чат.",
+    "bridge.queue.diagnostic.outgoing_failed": "Мост не смог отправить файл в Telegram.",
     "bridge.queue.already_empty": "Очередь уже пуста.",
     "bridge.queue.bridge_off": "Мост выключен; сообщение сохранено в очереди",
     "bridge.queue.clear_button": "Да, очистить",
@@ -657,7 +709,7 @@ RU = {
     "bridge.resume.invalid": "Некорректный выбор продолжения сессии.",
     "bridge.resume.new": "Начинаю новую беседу; ждавшее сообщение отправлено в неё.",
     "bridge.resume.summary": "Продолжаю сессию из summary.",
-    "bridge.screen.unavailable": "Снимок экрана недоступен; открой /capture.",
+    "bridge.screen.unavailable": "Снимок экрана недоступен; открой /cap.",
     "bridge.session.already_stopped": "сессия уже остановлена",
     "bridge.session.deselected": "Сессия уже не выбрана.",
     "bridge.session.error": "Ошибка: {exc}",

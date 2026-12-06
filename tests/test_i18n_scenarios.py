@@ -98,6 +98,18 @@ class EnglishInterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Orchard", card.args[0])
         self.assertIn("Clear queue", self.assert_english(card.args[0], card.kwargs["reply_markup"]))
 
+    def test_short_interrupt_commands_reach_the_interrupt_handler(self):
+        application = self.bridge.build_application()
+        routed = {}
+        for group in application.handlers.values():
+            for handler in group:
+                for command in getattr(handler, "commands", ()):
+                    routed[command] = getattr(handler.callback, "__func__", handler.callback)
+        interrupt = type(self.bridge).interrupt
+        for command in ("x", "esc", "interrupt"):
+            with self.subTest(command=command):
+                self.assertIs(routed.get(command), interrupt)
+
     async def test_command_menu(self):
         self.bridge.start_background = AsyncMock()
         self.bridge.watch = AsyncMock()
@@ -109,7 +121,7 @@ class EnglishInterfaceTests(unittest.IsolatedAsyncioTestCase):
         await self.bridge.watch_task
         for call in menu.await_args_list:
             commands = {entry.command: entry.description for entry in call.args[0]}
-            self.assertIn("sessions", commands)
+            self.assertIn("x", commands)
             self.assertIn("help", commands)
             for description in commands.values():
                 self.assert_english(description)

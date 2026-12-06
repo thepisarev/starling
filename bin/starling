@@ -127,6 +127,8 @@ Usage:
   starling control-recover [id]   recover abandoned control input under its send lock
   starling question-popup <id|title> <event-id> show pending question in attached tmux
   starling key <id|title> <key>    send Escape/Enter/Up/Down
+  starling waiting-key <id|title> <key> send a key for the matching registry-only screen
+  starling choose <id|title> <choiceFingerprint> <n|cancel> act in the matching dialog
   starling interrupt <id|title>
   starling capture <id|title> [lines]
   starling attach [id|title]
@@ -304,7 +306,11 @@ if not read_only:
     fcntl.flock(metadata_lock, fcntl.LOCK_EX)
 claude_root = Path(home) / ".claude"
 valid_id = re.compile(r"s-[A-Za-z0-9._-]+\Z")
-fields = ("pid", "sessionId", "cwd", "status", "statusUpdatedAt", "startedAt",
+claude_uuid = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+    re.IGNORECASE,
+)
+fields = ("pid", "sessionId", "cwd", "status", "waitingFor", "statusUpdatedAt", "startedAt",
           "updatedAt", "version", "kind", "entrypoint", "name")
 
 def read_json(path):
@@ -477,7 +483,16 @@ if needed:
     except OSError:
         pass
 for data in live.values():
-    data["transcript"] = transcripts.get(str(data.get("sessionId")) + ".jsonl", "")
+    session_id = data.get("sessionId")
+    name = str(session_id) + ".jsonl"
+    data["transcript"] = transcripts.get(name, "")
+    cwd = data.get("cwd")
+    if (not data["transcript"] and isinstance(session_id, str) and claude_uuid.fullmatch(session_id)
+            and isinstance(cwd, str) and os.path.isabs(cwd) and "\0" not in cwd):
+        # Claude may first create its transcript when a prompt is submitted.
+        # Advertise its expected location separately from files found on disk.
+        slug = re.sub(r"[^A-Za-z0-9]", "-", cwd)
+        data["expectedTranscript"] = str(claude_root / "projects" / slug / name)
 
 if mode == "info":
     print(json.dumps(live.get(wanted, {}), ensure_ascii=False))
@@ -614,8 +629,9 @@ cmd_inspect() {
     # Metadata mode intentionally omits tui: status/transcript callers need no
     # terminal capture, and registry status cannot prove a ready composer.
     if (( ! metadata_only )); then
-        tui=$(classify_tui_json "$id" "$data")
-        data=$(jq -c --argjson tui "$tui" '. + {tui:$tui}' <<<"$data")
+        tui=$(classify_tui_json "$id" "$data" inspect)
+        data=$(jq -c --argjson tui "$tui" '. + {tui:($tui | del(.waitingScreen, .waitingScreenHash))}
+            + ($tui | {waitingScreen, waitingScreenHash} | with_entries(select(.value != null)))' <<<"$data")
     fi
     if (( json )); then
         printf '%s\n' "$data"
@@ -2295,10 +2311,13 @@ pane_footer() {
 }
 
 pane_tasks_focus() {
-    local footer
+    local footer marker='(●|◯|○)'
     footer=$(pane_footer "$1")
-    if printf '%s\n' "$footer" | grep -q '↑/↓ to select' \
-        && printf '%s\n' "$footer" | grep -qE '^[[:space:]]*❯ ● main'; then
+    if [[ "$footer" == *"↑/↓ to select · enter to view tasks"* ]]; then
+        marker='[^[:space:]]+'
+    fi
+    if printf '%s\n' "$footer" | grep -qE '^[[:space:]]*↑/↓ to select([[:space:]]|$)' \
+        && printf '%s\n' "$footer" | grep -qE "^[[:space:]]*❯[[:space:]]+${marker}[[:space:]]"; then
         printf '%s\n' list
     elif printf '%s\n' "$footer" | grep -qE 'background tasks? .*enter to view tasks'; then
         printf '%s\n' pill
@@ -2340,7 +2359,7 @@ model_switch_choice_fields() {
     # Claude Code 2.1.227 does not append /model to the transcript until this
     # confirmation is answered. Bind the action to the complete semantic
     # shape and to the display name repeated in both the warning and choice 1.
-    # A generic numbered dialog must never become remotely keyable.
+    # A generic numbered dialog must never match this dedicated action.
     flat=$(printf '%s' "$pane" | tr '\n' ' ' | tr -s '[:space:]' ' ')
     [[ "$flat" == *"Switch model?"* ]] || return 1
     [[ "$flat" == *"Your next response will be slower and use more tokens"* ]] || return 1
@@ -2377,6 +2396,254 @@ pane_looks_like_other_modal() {
     flat=$(printf '%s' "$pane" | tr -d '\n')
     [[ "$flat" == *"Enter to confirm"* && "$flat" == *"Esc to "* ]] && return 0
     return 1
+}
+
+waiting_tui_json() {
+    send_python - "$@" <<'PY_WAITING'
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import time
+
+pane, status, reason, context, *poll_args = sys.argv[1:]
+registry_waiting = status == "waiting"
+waiting_for = json.loads(reason or "null")
+if not isinstance(waiting_for, str):
+    waiting_for = None
+
+menu_guide = re.compile(r"(?:Enter to (?:confirm|select)|↑/↓ to (?:select|navigate)|Tab to amend)", re.I)
+optional_guide = re.compile(r"Esc to (?:cancel|dismiss)|Space to (?:select|toggle)", re.I)
+tasks_guide = re.compile(r"Enter to view tasks", re.I)
+rule = re.compile(r"^\s*[─━═-]{3,}(?:\s+\S.*?\s+[─━═-]+)?\s*$")
+frame = re.compile(r"^\s*[│┃║┌└┐┘╭╮╰╯]")
+live_status = re.compile(r"^\s*(?:[✻✶✢✽✳✴·]\s+(?:.*…|\S.*\besc to interrupt\b)|⎿\s+Running[.…])", re.I)
+duration = re.compile(r"(?<!\w)\d+(?:\.\d+)?\s*(?:ms|[dhms])(?:\s+\d+(?:\.\d+)?\s*(?:ms|[dhms]))*(?!\w)")
+token_count = re.compile(r"(?<!\w)\d+(?:[.,]\d+)*[km]?(?=\s+tokens?\b)", re.I)
+timed_tokens = rf"\s*·\s*[↑↓]?\s*{token_count.pattern}\s+tokens?"
+counter_row = re.compile(
+    rf"(?:(?:elapsed|running)(?: time)?[: ]+\(?\s*{duration.pattern}(?:{timed_tokens})?"
+    rf"|\(?\s*{duration.pattern}{timed_tokens}"
+    rf"|\(?\s*[↑↓]\s*{token_count.pattern}\s+tokens?)\s*\)?",
+    re.I,
+)
+selected_row = re.compile(r"^\s*❯\s*(?:(\d+)\.\s*)?(\S.*)$")
+numbered_row = re.compile(r"^(\d+)\.\s*(\S.*)$")
+editable_label = re.compile(r"^(?:type here\b|other(?:$|[\s:(.…]))", re.I)
+danger_terms = re.compile(
+    r"delete|permanently|remove|drop|destroy|wipe|reset --hard|force|overwrite|удал|сотр|безвозврат"
+    r"|\b(?:rm|truncate|dd|mkfs|chmod|chown|kill|pkill|killall|shutdown|reboot|sudo|push)\b|\bgit\s+clean\b",
+    re.I,
+)
+
+
+def is_frame(row):
+    return bool(rule.fullmatch(row) or frame.match(row))
+
+
+def guide_parts(row):
+    return [part.strip() for part in re.split("[·|]", row.strip())]
+
+
+def is_guide(row):
+    return all(menu_guide.fullmatch(part) or optional_guide.fullmatch(part) for part in guide_parts(row))
+
+
+def is_tasks_guide(row):
+    return any(tasks_guide.fullmatch(part) for part in guide_parts(row))
+
+
+def read_menu(rows, allow_without_guide, *, closing=False):
+    cursors = [index for index, row in enumerate(rows) if row.lstrip().startswith("❯")]
+    if not cursors:
+        return "", [], False, ""
+    cursor = cursors[-1]
+    selected = selected_row.fullmatch(rows[cursor])
+    if not selected or selected[2].startswith(("● ", "◯ ", "○ ")):
+        return "", [], False, ""
+    numbered = selected[1] is not None
+    indent = selected.start(1 if numbered else 2)
+
+    def row_parts(row):
+        text = row.strip()
+        if not text or is_frame(row) or is_guide(row) or is_tasks_guide(row):
+            return None
+        return len(row) - len(row.lstrip()), text
+
+    # Include continuation lines on either side of the highlighted row. An
+    # unpaired continuation above the first option belongs to the question.
+    start = cursor
+    for index in range(cursor - 1, -1, -1):
+        parts = row_parts(rows[index])
+        if parts is None:
+            break
+        column, text = parts
+        if column < indent:
+            break
+        if column == indent:
+            if bool(numbered_row.fullmatch(text)) != numbered:
+                break
+            start = index
+
+    options = []
+    end = start
+    for index in range(start, len(rows)):
+        if index == cursor:
+            options.append((selected[1], selected[2].strip(), True))
+        else:
+            parts = row_parts(rows[index])
+            if parts is None:
+                break
+            column, text = parts
+            if column < indent:
+                break
+            if column > indent:
+                n, label, highlighted = options[-1]
+                options[-1] = n, f"{label} {text}", highlighted
+            else:
+                match = numbered_row.fullmatch(text)
+                if bool(match) != numbered:
+                    break
+                options.append((match[1] if match else None, match[2] if match else text, False))
+        end = index + 1
+    footer = next((row for row in rows[end:] if row.strip()), "")
+    # The two composer rules enclose a prompt and its wrapped continuation
+    # lines. A registry flag can waive the guide for unnumbered menus only.
+    preceding = rows[:start]
+    while preceding and not preceding[-1].strip():
+        preceding.pop()
+    in_composer = rule.fullmatch(footer) and (
+        rows[cursor].startswith("❯") or (preceding and rule.fullmatch(preceding[-1]))
+    )
+    if len(options) < 2 or in_composer or is_tasks_guide(footer):
+        return "", [], False, ""
+    has_guide = is_guide(footer) and any(menu_guide.fullmatch(part) for part in guide_parts(footer))
+    if not has_guide and not (allow_without_guide and (not numbered or closing)):
+        return "", [], False, ""
+    if numbered and any(raw_n != str(index) for index, (raw_n, _, _) in enumerate(options, 1)):
+        return "", [], False, ""
+    question = []
+    question_start = len(preceding)
+    for row in reversed(preceding):
+        if not row.strip() or is_frame(row):
+            break
+        question_start -= 1
+        if not live_status.match(row):
+            question.append(row.strip())
+    command = shell_command(rows[:start], question_start)
+    return "\n".join(reversed(question)), options, numbered, command
+
+
+def visible_lines(text):
+    lines = text.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return lines
+
+
+def stable_text(text):
+    text = token_count.sub("", duration.sub("", text))
+    return re.sub(r"\d+(?:[.,]\d+)*", "", text).strip()
+
+
+def fingerprint(question, labels, numbered, command="", *, stable=False):
+    # Skip display counters without losing numeric targets in the question,
+    # labels, or shell command used to guard the actual choice.
+    question = "\n".join(row for row in question.splitlines() if not counter_row.fullmatch(row))
+    if stable:
+        question = stable_text(question)
+        labels = [stable_text(label) for label in labels]
+        command = stable_text(command)
+    content = json.dumps([question, labels, numbered, command], ensure_ascii=False).encode()
+    return hashlib.sha256(content).hexdigest()[:16]
+
+
+def shell_command(rows, question_start):
+    # Bash permission dialogs can put a blank line between the command and
+    # question. The nearest tool heading carries the context for this menu.
+    for index in range(len(rows) - 1, -1, -1):
+        heading = rows[index].strip().casefold()
+        if heading in {"bash command", "shell command"}:
+            end = len(rows)
+            if question_start > index + 1 and not rows[question_start - 1].strip():
+                end = question_start
+            command_rows = rows[index + 1:end]
+            command_rows += [
+                row for row in rows[end:]
+                if not live_status.match(row) and not counter_row.fullmatch(row.strip())
+            ]
+            return "\n".join(row.strip() for row in command_rows if row.strip())
+        if is_frame(rows[index]):
+            break
+    return ""
+
+
+def poll_frame(socket, expected, selected=None):
+    # During polling the lock is held by the caller. Reuse one Python
+    # process for all captures and budget each call within the deadline.
+    deadline = time.monotonic() + (3 if selected is None else 1)
+    previous_without_menu = False
+    while (remaining := deadline - time.monotonic()) > 0.1:
+        time.sleep(0.1)
+        try:
+            capture = subprocess.check_output(
+                ["tmux", "-S", socket, "capture-pane", "-p", "-J", "-t", "main"],
+                text=True, stderr=subprocess.DEVNULL, timeout=max(0, deadline - time.monotonic()),
+            )
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            break
+        # The old menu can still be visible when a key guide is removed or a
+        # pending hook takes classification priority. Confirm its actual exit.
+        rows = visible_lines(capture)
+        question, options, numbered, command = read_menu(rows[-40:], True, closing=selected is None)
+        if selected is None:
+            without_menu = bool(rows) and not options
+            if without_menu and previous_without_menu:
+                return 0
+            previous_without_menu = without_menu
+        elif rows:
+            same_menu = bool(options) and fingerprint(
+                question, [label for _, label, _ in options], numbered, command
+            ) == expected
+            current = next((index for index, (_, _, active) in enumerate(options, 1) if active), None)
+            if not same_menu or current != selected:
+                print(capture, end="")
+                return 0
+    print("Choice dialog did not close" if selected is None else "Selection did not move", file=sys.stderr)
+    return 69
+
+
+if context in {"move", "close"}:
+    socket, expected, *selected = poll_args
+    raise SystemExit(poll_frame(socket, expected, int(selected[0]) if selected else None))
+
+lines = visible_lines(pane)
+question, options, numbered, command = read_menu(lines[-40:], registry_waiting)
+if not (options or registry_waiting):
+    raise SystemExit(1)
+labels = [label for _, label, _ in options]
+result = {
+    "class": "waiting",
+    "hint": "registry" if registry_waiting else "screen",
+    "waitingFor": waiting_for,
+    "question": question[-1500:],
+    "options": [dict(n=n, label=label[:60], selected=selected,
+                     **({"editable": True} if editable_label.match(label) else {}))
+                for n, (_, label, selected) in enumerate(options[:9], 1)],
+    "numbered": numbered,
+    "fingerprint": fingerprint(question, labels, numbered, command, stable=True),
+    "choiceFingerprint": fingerprint(question, labels, numbered, command) if options else None,
+    "danger": any(danger_terms.search(text) for text in [question, command, *labels]),
+}
+if context == "inspect" and not options:
+    screen = lines[-15:]
+    result["waitingScreen"] = "\n".join(screen)
+    stable_screen = "\n".join(stable_text(row) for row in screen if not live_status.match(row))
+    result["waitingScreenHash"] = hashlib.sha256(stable_screen.encode()).hexdigest()
+print(json.dumps(result, ensure_ascii=False))
+raise SystemExit(0 if options else 2)
+PY_WAITING
 }
 
 pane_is_hook_wait() {
@@ -2502,10 +2769,10 @@ pane_may_be_plain_composer() {
 }
 
 classify_tui_json() {
-    local id=${1:?session id is required} socket pane status
+    local id=${1:?session id is required} socket pane status="none" reason="null" waiting
     local model_state model_target model_selected
-    local focus
-    local hook_pending=0 composer_checked=0 flat service_active=false
+    local focus="" paste_chip=0
+    local hook_pending=0 composer_checked=0 waiting_candidate=0 service_active=false
     if ! valid_session_id "$id"; then
         printf '%s\n' '{"class":"unreadable","hint":"bad-id"}'
         return 0
@@ -2513,8 +2780,8 @@ classify_tui_json() {
     socket=$(socket_path "$id" 2>/dev/null || true)
     if [[ -n "${2:-}" ]]; then
         # inspect already owns a systemd/registry snapshot; do not query again.
-        IFS=$'\t' read -r service_active status < <(
-            jq -r '[.active, (.claude.status // "")] | @tsv' <<<"$2"
+        IFS=$'\t' read -r service_active status reason < <(
+            jq -r '[.active, (.claude.status // "none"), (.claude.waitingFor | tojson)] | join("\t")' <<<"$2"
         )
     else
         systemctl --user is-active --quiet "starling-${id}.service" && service_active=true
@@ -2525,13 +2792,26 @@ classify_tui_json() {
         printf '%s\n' '{"class":"unreadable","hint":"no-tmux"}'
         return 0
     fi
-    pane=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null || true)
-    flat=${pane//$'\n'/}
+    if (( $# >= 4 )); then
+        pane=$4
+    elif ! pane=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null); then
+        printf '%s\n' '{"class":"unreadable","hint":"capture-failed"}'
+        return 0
+    fi
+    if [[ -z "${2:-}" ]]; then
+        IFS=$'\t' read -r status reason < <(
+            claude_info_for_id "$id" | jq -r '[.status // "none", (.waitingFor | tojson)] | join("\t")'
+        ) || true
+    fi
+    local guide='[Ee]nter to (confirm|select)|↑/↓ to (select|navigate)|[Tt]ab to amend'
+    if [[ "$status" == waiting || ( "$status" != busy && "$pane" == *❯* && "$pane" =~ $guide ) ]]; then
+        waiting_candidate=1
+    fi
     session_has_pending_hook "$id" && hook_pending=1
     # The ordinary composer needs none of the modal parsers. These cheap
     # guards are deliberately broader than their recognisers below: ambiguous
     # frames still take the complete path, including its original precedence.
-    if (( ! hook_pending )) && pane_may_be_plain_composer "$pane"; then
+    if (( ! hook_pending && ! waiting_candidate )) && pane_may_be_plain_composer "$pane"; then
         composer_checked=1
         if current_input_text "$id" >/dev/null 2>&1; then
             printf '%s\n' '{"class":"ready","hint":"composer"}'
@@ -2561,24 +2841,27 @@ classify_tui_json() {
         printf '%s\n' '{"class":"unknown-modal","hint":"auto-mode-setup","autoModeSetup":true}'
         return 0
     fi
-    if pane_looks_like_other_modal "$pane"; then
-        printf '%s\n' '{"class":"unknown-modal","hint":"numbered-choice"}'
-        return 0
-    fi
-    if printf '%s\n' "$pane" | grep -qF '[Pasted text'; then
-        printf '%s\n' '{"class":"paste-chip","hint":"paste-chip"}'
-        return 0
-    fi
-    if focus=$(pane_tasks_focus "$pane"); then
+    [[ "$pane" == *'[Pasted text'* ]] && paste_chip=1
+    if (( ! paste_chip )) && focus=$(pane_tasks_focus "$pane"); then
         jq -cn --arg hint "$focus" '{class:"tasks-focus",hint:$hint}'
         return 0
     fi
-    if (( ! composer_checked )) && current_input_text "$id" >/dev/null 2>&1; then
+    if (( waiting_candidate )) && waiting=$(waiting_tui_json "$pane" "$status" "$reason" "${3:-}"); then
+        printf '%s\n' "$waiting"
+        return 0
+    fi
+    if (( ! composer_checked && ! paste_chip )) \
+        && ! pane_looks_like_other_modal "$pane" && current_input_text "$id" >/dev/null 2>&1; then
         printf '%s\n' '{"class":"ready","hint":"composer"}'
         return 0
     fi
-    if [[ -z "${2:-}" ]]; then
-        status=$(claude_info_for_id "$id" | jq -r '.status // empty' 2>/dev/null || true)
+    if [[ -n "${waiting:-}" ]]; then
+        printf '%s\n' "$waiting"
+        return 0
+    fi
+    if (( paste_chip )); then
+        printf '%s\n' '{"class":"paste-chip","hint":"paste-chip"}'
+        return 0
     fi
     if [[ "$status" == busy ]]; then
         printf '%s\n' '{"class":"busy","hint":"generating"}'
@@ -2846,23 +3129,145 @@ cmd_model_switch_choice() {
 }
 
 cmd_key() {
-    (( $# >= 2 )) || { echo "Usage: starling key <id|title> <Escape|Enter|Up|Down|Tab|1..9>" >&2; exit 2; }
+    local mode=$1
+    shift
+    (( $# >= 2 )) || { echo "Usage: starling $mode <id|title> <Escape|Enter|Up|Down|Tab|1..9>" >&2; exit 2; }
     local key=${!#}
     set -- "${@:1:$(($# - 1))}"
     case "$key" in
         Escape|Enter|Up|Down|Tab|[1-9]) ;;
         *) echo "Unsupported control key: $key" >&2; return 2 ;;
     esac
-    local id lock
+    if [[ "$mode" == waiting-key && -z "${STARLING_WAITING_TOKEN:-}" ]]; then
+        echo 'Missing STARLING_WAITING_TOKEN for waiting-key' >&2
+        return 2
+    fi
+    local id lock snapshot state token
     id=$(resolve_id "$*")
-    require_live_tmux "$id"
+    if [[ "$mode" == key ]]; then
+        require_live_tmux "$id"
+    fi
     lock="$state_dir/.send-${id}.lock"
     exec 8>"$lock"
-    flock -x 8
+    flock -x 8 || return 69
+    if [[ "$mode" == waiting-key ]]; then
+        snapshot=$(choice_snapshot "$id") || return $?
+        state=$(classify_tui_json "$id" "$snapshot" inspect) || return 69
+        token=$(jq -r '
+            if .class == "waiting" and (.options | length) == 0 and .waitingScreenHash then
+                "waiting:" + ((.waitingFor // "") | gsub("\\d+"; "")) + ":" + .waitingScreenHash
+            else .class end
+        ' <<<"$state") || return 69
+        [[ "$token" != unreadable ]] || return 69
+        if [[ "$token" != waiting:* || "$token" != "$STARLING_WAITING_TOKEN" ]]; then
+            echo 'Registry-only waiting screen changed' >&2
+            return 65
+        fi
+    fi
     tmux -S "$(socket_path "$id")" send-keys -t main "$key"
     flock -u 8
     printf 'Key sent: %s -> %s\n' "$id" "$key"
 }
+
+check_choice_state() {
+    local state=$1 fingerprint=$2 visible
+    visible=$(jq -r 'if .class == "waiting" then .choiceFingerprint else .class end' <<<"$state") || return 69
+    case "$visible" in
+        "$fingerprint") return 0 ;;
+        unreadable) return 69 ;;
+        *) printf '%s\n' "$state"; return 65 ;;
+    esac
+}
+
+choice_snapshot() {
+    local snapshot
+    snapshot=$(session_json "$1") || return 69
+    if [[ -n "${STARLING_WAITING_REGISTRY_EPOCH:-}" ]] && ! jq -e \
+        --argjson expected "$STARLING_WAITING_REGISTRY_EPOCH" '
+        (.claude.sessionId // "") == $expected[0] and
+        ($expected[1] == "" or
+         (.claude.status == "waiting" and (.claude.statusUpdatedAt // "") == $expected[1]))
+    ' <<<"$snapshot" >/dev/null; then
+        echo 'Waiting dialog registry epoch changed' >&2
+        return 65
+    fi
+    printf '%s\n' "$snapshot"
+}
+
+cmd_choose() (
+    (( $# >= 3 )) || { echo 'Usage: starling choose <id|title> <choiceFingerprint> <n|cancel>' >&2; return 2; }
+    local fingerprint=${@: -2:1} wanted=${!#}
+    set -- "${@:1:$(($# - 2))}"
+    [[ "$fingerprint" =~ ^[a-f0-9]{16}$ && ( "$wanted" == cancel || "$wanted" =~ ^[1-9]$ ) ]] || {
+        echo 'Invalid dialog fingerprint or choice number' >&2
+        return 2
+    }
+
+    local id socket snapshot pane state option label selected direction expected
+    id=$(resolve_id "$*") || return 69
+    socket=$(socket_path "$id") || return 69
+    exec 8>"$state_dir/.send-${id}.lock"
+    flock -x 8 || return 69
+
+    # Use the same classification and precedence as inspect on every frame
+    # that could result in a key. A failed capture never proves closure.
+    snapshot=$(choice_snapshot "$id") || return $?
+    state=$(classify_tui_json "$id" "$snapshot") || return 69
+    check_choice_state "$state" "$fingerprint" || return $?
+    if [[ "$wanted" == cancel ]]; then
+        tmux -S "$socket" send-keys -t main Escape || return 69
+        waiting_tui_json '' '' null close "$socket" "$fingerprint" || return 69
+        printf 'Choice cancelled: %s\n' "$id"
+        return 0
+    fi
+    option=$(jq -ce --argjson n "$wanted" '.options[] | select(.n == $n)' <<<"$state") || {
+        echo 'Choice is no longer visible' >&2
+        return 69
+    }
+    if jq -e '.editable' <<<"$option" >/dev/null; then
+        echo 'Choice requires input in the terminal' >&2
+        return 69
+    fi
+    label=$(jq -r '.label' <<<"$option")
+
+    if jq -e '.numbered' <<<"$state" >/dev/null; then
+        tmux -S "$socket" send-keys -t main "$wanted" || return 69
+    else
+        selected=$(jq -r '.options[] | select(.selected) | .n' <<<"$state")
+        [[ "$selected" =~ ^[1-9]$ ]] || return 69
+        while (( selected != wanted )); do
+            if (( selected < wanted )); then
+                direction=Down
+                expected=$((selected + 1))
+            else
+                direction=Up
+                expected=$((selected - 1))
+            fi
+            tmux -S "$socket" send-keys -t main "$direction" || return 69
+            pane=$(waiting_tui_json '' '' null move "$socket" "$fingerprint" "$selected") || return 69
+            snapshot=$(choice_snapshot "$id") || return $?
+            state=$(classify_tui_json "$id" "$snapshot" '' "$pane") || return 69
+            check_choice_state "$state" "$fingerprint" || return $?
+            if ! jq -e --argjson n "$expected" '.numbered == false and any(.options[]; .n == $n and .selected)' <<<"$state" >/dev/null; then
+                echo 'Selection moved unexpectedly' >&2
+                return 69
+            fi
+            selected=$expected
+        done
+
+        snapshot=$(choice_snapshot "$id") || return $?
+        state=$(classify_tui_json "$id" "$snapshot") || return 69
+        check_choice_state "$state" "$fingerprint" || return $?
+        if ! jq -e --argjson n "$wanted" '.numbered == false and any(.options[]; .n == $n and .selected)' <<<"$state" >/dev/null; then
+            echo 'Selected choice changed before Enter' >&2
+            return 69
+        fi
+        tmux -S "$socket" send-keys -t main Enter || return 69
+    fi
+
+    waiting_tui_json '' '' null close "$socket" "$fingerprint" || return 69
+    printf 'Choice applied: %s -> %s %s\n' "$id" "$wanted" "$label"
+)
 
 cmd_capture() {
     (( $# )) || { echo "Usage: starling capture <id|title> [lines]" >&2; exit 2; }
@@ -3558,7 +3963,8 @@ case "$cmd" in
     control-send) cmd_control_send "$@" ;;
     control-recover) cmd_control_recover "$@" ;;
     question-popup) cmd_question_popup "$@" ;;
-    key) cmd_key "$@" ;;
+    key|waiting-key) cmd_key "$cmd" "$@" ;;
+    choose) cmd_choose "$@" ;;
     interrupt) cmd_interrupt "$@" ;;
     capture) cmd_capture "$@" ;;
     attach) cmd_attach "$@" ;;

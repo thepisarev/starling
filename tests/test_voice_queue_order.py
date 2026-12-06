@@ -480,19 +480,37 @@ class VoiceQueueOrderTests(unittest.IsolatedAsyncioTestCase):
         await self.drain()
         self.assertEqual(self.starling.calls[-1][1], "finally heard\n\nlater text")
 
-    async def test_audio_file_is_recognised_like_a_voice_message(self):
-        update = self.voice_update()
+    async def test_audio_file_attached_as_a_file_arrives_as_that_file(self):
+        # Owner, 05.12: "Новая запись 40" (m4a, Telegram type audio) was
+        # transcribed and the original deleted. A file attached as a file
+        # must reach the session as the file, with its name and caption.
+        update = self.update(1, caption="о чём это")
         message = update.effective_message
-        message.audio = SimpleNamespace(file_id="audio-1", duration=2, file_size=16, file_name=None,
-                                        mime_type="audio/mpeg")
+        message.document = None
         message.voice = None
-        message.caption = "о чём это"
-        self.bridge.whisper.transcribe = AsyncMock(return_value="audio words")
-        await self.bridge.voice(update, self.application)
+        message.audio = SimpleNamespace(file_id="audio-1", duration=395, file_size=16,
+                                        file_name="Новая запись 40.m4a", mime_type="audio/mp4")
+        self.bridge.whisper.transcribe = AsyncMock(return_value="must not be used")
+        await self.bridge.attachment(update, self.application)
         row = self.items()[0]
-        self.assertEqual((row["label"], row["file_id"], Path(row["path"]).suffix), ("Голосовое", "audio-1", ".mp3"))
+        self.assertEqual(row["file_id"], "audio-1")
+        self.assertTrue(row["path"].endswith("Новая запись 40.m4a"))
         await self.drain()
-        self.assertEqual(self.starling.calls[-1][1], "о чём это\naudio words")
+        sent = self.starling.calls[-1][1]
+        self.assertIn("о чём это", sent)
+        self.assertIn("Новая запись 40.m4a", sent)
+        self.bridge.whisper.transcribe.assert_not_called()
+        self.assertTrue(Path(row["path"]).exists())
+
+    async def test_unnamed_audio_file_keeps_its_declared_type(self):
+        update = self.update(1)
+        message = update.effective_message
+        message.document = None
+        message.voice = None
+        message.audio = SimpleNamespace(file_id="audio-2", duration=2, file_size=16,
+                                        file_name=None, mime_type="audio/mpeg")
+        await self.bridge.attachment(update, self.application)
+        self.assertEqual(Path(self.items()[0]["path"]).suffix, ".mp3")
 
     async def test_voice_that_waited_long_still_gets_its_retry_window(self):
         from starling.voice import TemporaryTranscriptionError
