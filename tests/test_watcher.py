@@ -63,11 +63,11 @@ class FakeBot:
     async def send_chat_action(self, *, chat_id, action):
         self.messages.append((chat_id, f"action:{action}"))
 
-    async def send_photo(self, *, chat_id, photo, caption):
+    async def send_photo(self, *, chat_id, photo, caption, **timeouts):
         self.messages.append((chat_id, f"photo:{Path(photo).name}:{caption}"))
         return SimpleNamespace(message_id=len(self.messages))
 
-    async def send_document(self, *, chat_id, document, filename, caption):
+    async def send_document(self, *, chat_id, document, filename, caption, **timeouts):
         self.messages.append((chat_id, f"document:{filename}:{caption}"))
         return SimpleNamespace(message_id=len(self.messages))
 

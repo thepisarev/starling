@@ -259,7 +259,7 @@ class Bridge:
         self.state = StateStore(config.state_db)
         self.topics = TopicManager(
             self.state, reserve=lambda bot, **kw: self._reserve_outgoing(bot, **kw),
-            record_message=self._record_session_message,
+            record_message=self._record_session_message, farewell=self._topic_farewell,
         )
         self.topic_registry_poll = None
         self.topic_stop_deadlines: dict[str, float] = {}
@@ -644,9 +644,15 @@ class Bridge:
         if not live:
             thread = row["thread_id"] if row and row["status"] in {"open", "closing", "closed"} else None
         else:
+            if (not row or row["status"] in {"rejected", "ended"}) and await self._adopt_topic(chat_id, session_id):
+                row = self.state.topic(chat_id, session_id)
             if row and row["status"] in {"closed", "closing"}:
                 await self.topics.sync(bot, chat_id, session_id, active=True, title=title)
-            thread = await self.topics.thread_for(bot, chat_id, session_id, title)
+            if (row and row["status"] in {"open", "closing", "closed", "pending"}) or self._topic_wanted(session_id, row):
+                thread = await self.topics.thread_for(bot, chat_id, session_id, title)
+            else:
+                # Service sessions the owner never talked to stay in General.
+                thread = None
         field = "caption" if "caption" in kwargs else "text" if "text" in kwargs else None
         if thread is not None:
             threaded = dict(kwargs)
@@ -685,6 +691,88 @@ class Bridge:
         if type(message_id) is int:
             self.state.remember_route(message_id, session_id)
         return sent
+
+    def _topic_wanted(self, session_id: str, row: dict | None) -> bool:
+        """08.12: a topic only for a conversation the owner takes part in."""
+        if row and row["status"] == "deleted":
+            # The owner deleted the topic: keep this run of the session in General.
+            return False
+        return (session_id == self.state.active_session()
+                or self.state.get_setting(f"topic_wanted:{session_id}") == "1")
+
+    def _resume_payload(self, session_id: str, info: dict[str, Any]) -> dict[str, str] | None:
+        claude = info.get("claude") or {}
+        resume_uuid = str(claude.get("sessionId") or "") if isinstance(claude, dict) else ""
+        resume_uuid = resume_uuid or (self.state.get_setting(f"claude_uuid:{session_id}") or "")
+        source = str(info.get("workdir") or info.get("source") or "")
+        if not (UUID_RE.fullmatch(resume_uuid) and source):
+            return None
+        return {"project": str(info.get("project") or Path(source).name), "path": source, "uuid": resume_uuid}
+
+    @staticmethod
+    def _ended_summary(title: str, info: dict[str, Any], transcript: Path | None) -> str:
+        """Runs in a worker thread: no database access here."""
+        duration = ""
+        try:
+            started = datetime.fromisoformat(str(info.get("created") or "")).timestamp()
+            minutes = max(1, int((time.time() - started) // 60))
+            duration = (tr("duration_minutes", count=minutes) if minutes < 60 else
+                        tr("duration_hours", count=minutes // 60) if minutes < 48 * 60 else
+                        tr("duration_days", count=minutes // 1440))
+        except (TypeError, ValueError, OverflowError):
+            pass
+        lines = [tr("topic_ended_card", title=title, duration=duration)]
+        if transcript is not None:
+            entries = conversation_page(transcript, page=0, page_size=20).entries
+            asked = next((e.text for e in reversed(entries) if e.role == "user"), "")
+            answer = next((e.text for e in reversed(entries) if e.role != "user"), "")
+
+            def line(text: str) -> str:
+                text = " ".join(text.split())
+                return text if len(text) <= 180 else text[:179].rstrip() + "…"
+            if asked:
+                lines.append(tr("topic_ended_asked", text=line(asked)))
+            if answer:
+                lines.append(tr("topic_ended_result", text=line(answer)))
+        return redact("\n".join(lines))
+
+    async def _topic_farewell(self, bot: Any, chat_id: int, session_id: str, row: dict | None, *,
+                              interrupted: bool, claim: Any = None) -> None:
+        """The trace a finished topic leaves: a notice in it or a card in General."""
+        try:
+            info = await self.starling.inspect(session_id)
+        except (StarlingError, OSError, ValueError):
+            info = {}
+        group_id = f"ended:{session_id}:{uuid.uuid4().hex}"
+        buttons: list[InlineKeyboardButton] = []
+        resume = self._resume_payload(session_id, info) if info else None
+        if resume is not None:
+            token = self.state.create_action("resume", resume, group_id=group_id)
+            buttons.append(InlineKeyboardButton(tr("topic_continue"), callback_data=f"action:{token}"))
+        if interrupted:
+            token = self.state.create_action("topic_dismiss", {"session_id": session_id}, group_id=group_id)
+            buttons.append(InlineKeyboardButton(tr("topic_dismiss"), callback_data=f"action:{token}"))
+            thread_id = row["thread_id"] if row else None
+            sent = await bot.send_message(chat_id=chat_id, message_thread_id=thread_id,
+                                          text=tr("topic_interrupted_notice"),
+                                          reply_markup=InlineKeyboardMarkup([buttons]))
+            self._record_session_message(session_id, sent, thread_id=thread_id)
+            return
+        token = self.state.create_action("history", {"session_id": session_id, "page": 0, "full": False},
+                                         group_id=group_id)
+        buttons.append(InlineKeyboardButton(tr("topic_history"), callback_data=f"action:{token}"))
+        title = (row or {}).get("name") or self._session_title(session_id)
+        transcript = self._transcript_for_info(info) if info else None
+        text = await asyncio.to_thread(self._ended_summary, str(title), info, transcript)
+        if claim is not None:
+            claim()
+        sent = await bot.send_message(chat_id=chat_id, text=text,
+                                      reply_markup=InlineKeyboardMarkup([buttons]))
+        self._record_session_message(session_id, sent)
+        message_id = getattr(sent, "message_id", None)
+        if type(message_id) is int:
+            self.state.remember_route(message_id, session_id)
+        self.state.clear_setting(f"topic_wanted:{session_id}")
 
     def _source(self, session_id: str, timestamp: float = 0.0, *,
                 transcript: str = "", claude_id: str = "") -> dict:
@@ -5240,6 +5328,12 @@ class Bridge:
                 return
             await self._session_reply(update, action_session, result)
             return
+        if action == "topic_dismiss":
+            chat = self.state.owner_chat()
+            if chat is not None:
+                self.state.remove_topic_now(chat, str(payload.get("session_id") or ""))
+                self.topic_registry_poll = None
+            return True
         if action == "history":
             session_id = str(payload.get("session_id") or "")
             page = int(payload.get("page") or 0)
@@ -8797,6 +8891,23 @@ class Bridge:
             return
         self.topic_registry_poll = self.registry_polled_at
         live = {str(info["id"]) for info in sessions if info.get("active") and info.get("id")}
+        if fresh:
+            stopped = set()
+            for sid in self.state.dismissed_topics(chat):
+                if sid in live:
+                    continue
+                try:
+                    if (await self.starling.inspect(sid)).get("active") is False:
+                        stopped.add(sid)
+                except StarlingError as exc:
+                    if "not found" in str(exc).lower():
+                        stopped.add(sid)
+                except (OSError, ValueError):
+                    pass
+            self.state.end_dismissed_topics(chat, stopped)
+            for sid in stopped:
+                self.state.clear_setting(f"topic_wanted:{sid}")
+            await self._hand_topics_to_successors(bot, chat, sessions)
         rows = self.state.topics(chat)
         mapped = {row["session_id"] for row in rows}
         self.startup_topics.intersection_update(mapped)
@@ -8812,11 +8923,16 @@ class Bridge:
                 self.startup_topics.discard(sid)
                 self.topic_stop_deadlines.pop(sid, None)
             else:
-                if row["status"] == "closed":
+                if row["status"] == "closed" and (row["retry_at"] is not None and time.time() < row["retry_at"]):
                     continue
                 try:
                     info = await self.starling.inspect(sid)
-                except (StarlingError, OSError, ValueError):
+                except StarlingError as exc:
+                    # starling forgot a long-gone session: it is stopped for good.
+                    if "not found" not in str(exc).lower():
+                        continue
+                    info = {"active": False}
+                except (OSError, ValueError):
                     continue
                 if info.get("active") is not False:
                     continue
@@ -8829,6 +8945,36 @@ class Bridge:
             if not active and (self.state.topic(chat, sid) or {}).get("status") in {"closed", "deleted"}:
                 self.startup_topics.discard(sid)
                 self.topic_stop_deadlines.pop(sid, None)
+
+    async def _adopt_topic(self, chat: int, session_id: str) -> bool:
+        """Before a resumed session's first message: take over its predecessor's topic."""
+        info = (self.live_owners or {}).get(session_id)
+        if not info:
+            return False
+        return await self._take_over_topics(chat, {session_id: info}, only=session_id)
+
+    async def _hand_topics_to_successors(self, bot: Any, chat: int, sessions: list[dict]) -> None:
+        """«Продолжить» on an interrupted topic: the new session talks in the same topic."""
+        live = {str(info["id"]): info for info in sessions if info.get("active") and info.get("id")}
+        await self._take_over_topics(chat, live)
+
+    async def _take_over_topics(self, chat: int, live: dict[str, dict], *, only: str = "") -> bool:
+        taken = False
+        for row in self.state.topics(chat):
+            old = row["session_id"]
+            if row["status"] != "closed" or old in live:
+                continue
+            successor = self._resumed_successor(old, live)
+            if successor is None or (only and str(successor["id"]) != only):
+                continue
+            new_id = str(successor["id"])
+            # Under the old session's lock: its removal may be mid-delete.
+            async with self.topics._lock(chat, old):
+                if self.state.rebind_topic(row["attempt_id"], new_id):
+                    self.state.set_setting(f"topic_wanted:{new_id}", "1")
+                    logger.info("topic of %s continues with %s", old, new_id)
+                    taken = True
+        return taken
 
     async def _watch_hook_drift(self, application: Application, now: float) -> None:
         """Bounded read-only check every 15 minutes; same alert at most per 6h."""
@@ -8902,10 +9048,15 @@ class Bridge:
         session_id: str = "",
     ) -> Any:
         media_type, _ = mimetypes.guess_type(filename)
+        # 08.12: a local Bot API server answers only after it has uploaded the
+        # whole file to Telegram; an 11 MB PDF outlived the default wait and the
+        # owner got a false "not confirmed". Wait a minute plus 10 s per MB.
+        wait = upload_timeout(path)
         if media_type and media_type.startswith("image/"):
             try:
                 return await self._session_send(bot, session_id, bot.send_photo,
-                    chat_id=chat_id, photo=path, caption=caption[:1024]
+                    chat_id=chat_id, photo=path, caption=caption[:1024],
+                    read_timeout=wait, write_timeout=wait,
                 )
             except BadRequest:
                 # Telegram does not accept every image encoding as a photo;
@@ -8916,6 +9067,7 @@ class Bridge:
             document=path,
             filename=filename,
             caption=caption[:1024],
+            read_timeout=wait, write_timeout=wait,
         )
 
     def _ingest_outbox(self, *, session_id: str | None = None,
@@ -11961,6 +12113,15 @@ def _copy_local_telegram_file(
     except Exception:
         temporary.unlink(missing_ok=True)
         raise
+
+
+def upload_timeout(path: Path) -> float:
+    """Seconds to wait for an upload: one minute plus ten per megabyte, at most 30 min."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        size = 0
+    return min(1800.0, 60.0 + 10.0 * size / 1_000_000)
 
 
 CLOUD_BOT_API_ORIGIN = "https://api.telegram.org"

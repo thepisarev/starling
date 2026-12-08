@@ -1,10 +1,19 @@
 """Telegram sessions, navigation, and attachment intake."""
 
 RU = {
-    "topic_finished_notice": "✓ сессия завершена",
+    "topic_interrupted_notice": "⚠ Сессия прервалась: сервер или мост перезапускался. Продолжить можно здесь же; через сутки ветка уйдёт в «Все».",
+    "topic_ended_card": "✓ {title} · завершена{duration}",
+    "topic_ended_asked": "Просил: {text}",
+    "topic_ended_result": "Итог: {text}",
+    "topic_continue": "▶ Продолжить",
+    "topic_history": "📄 История",
+    "topic_dismiss": "Убрать",
+    "duration_minutes": " · {count} мин",
+    "duration_hours": " · {count} ч",
+    "duration_days": " · {count} дн",
     "session_topic_unknown": "Не знаю, чья это тема — /sessions.",
     "session_topic_keyboard_hint": "Переключить получателя можно в общей ветке.",
-    "session_topic_closed": "Сессия завершена. Открытые сессии — /sessions.",
+    "session_topic_closed": "Сессия не запущена. Нажми «▶ Продолжить» выше или открой /sessions.",
     "session_topic_link": "Открыть тему",
     "flood_ten": "{count} отправок за 10 минут",
     "flood_three": "{count} отправок за 3 минуты",
@@ -130,10 +139,19 @@ RU = {
 }
 
 EN = {
-    "topic_finished_notice": "✓ session ended",
+    "topic_interrupted_notice": "⚠ The session was interrupted: the server or the bridge restarted. Continue it right here; after a day the topic moves to General.",
+    "topic_ended_card": "✓ {title} · ended{duration}",
+    "topic_ended_asked": "Asked: {text}",
+    "topic_ended_result": "Result: {text}",
+    "topic_continue": "▶ Continue",
+    "topic_history": "📄 History",
+    "topic_dismiss": "Remove",
+    "duration_minutes": " · {count} min",
+    "duration_hours": " · {count} h",
+    "duration_days": " · {count} d",
     "session_topic_unknown": "I don’t know which session this topic belongs to. See /sessions.",
     "session_topic_keyboard_hint": "Switch recipients in the general chat.",
-    "session_topic_closed": "Session ended. See /sessions for open sessions.",
+    "session_topic_closed": "The session is not running. Tap «▶ Continue» above or open /sessions.",
     "session_topic_link": "Open topic",
     "flood_ten": "{count} sends in 10 minutes",
     "flood_three": "{count} sends in 3 minutes",

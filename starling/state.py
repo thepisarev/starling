@@ -1149,6 +1149,10 @@ class StateStore:
         )
         self._db.commit()
 
+    def clear_setting(self, key: str) -> None:
+        self._db.execute("DELETE FROM settings WHERE key=?", (key,))
+        self._db.commit()
+
     def work_view_enabled(self) -> bool:
         return self.get_setting("work_view_default") == "1"
 
@@ -1599,7 +1603,7 @@ class StateStore:
         if row and row["status"] == "pending":
             if row["retry_at"] is not None or now < row["created_at"] + 120:
                 return False
-        elif row and row["status"] not in {"rejected", "deleted"}:
+        elif row and row["status"] not in {"rejected", "deleted", "ended"}:
             return False
         count = self._db.execute("SELECT count(*) FROM topic_attempts WHERE chat_id=? "
                                  "AND started>?", (chat_id, now - 60)).fetchone()[0]
@@ -1642,7 +1646,7 @@ class StateStore:
 
     def finish_topic(self, attempt: int, thread_id: int) -> int | None:
         with self._db:
-            self._db.execute("UPDATE session_topics SET status='open',thread_id=? "
+            self._db.execute("UPDATE session_topics SET status='open',thread_id=?,retry_at=NULL "
                              "WHERE attempt_id=? AND status='pending'", (thread_id, attempt))
             self._db.execute("UPDATE topic_attempts SET thread_id=? WHERE id=?", (thread_id, attempt))
             row = self._db.execute("SELECT thread_id FROM session_topics WHERE attempt_id=?",
@@ -1676,6 +1680,51 @@ class StateStore:
         with self._db:
             return bool(self._db.execute("UPDATE session_topics SET status=? "
                                          "WHERE attempt_id=? AND status=?", (new, attempt, old)).rowcount)
+
+    def schedule_topic_delete(self, attempt: int, delete_after: float) -> bool:
+        """closing -> closed with the moment the topic may be deleted."""
+        with self._db:
+            return bool(self._db.execute("UPDATE session_topics SET status='closed', retry_at=? "
+                                         "WHERE attempt_id=? AND status='closing'",
+                                         (delete_after, attempt)).rowcount)
+
+    def remove_topic_now(self, chat_id: int, session_id: str) -> bool:
+        """The owner asked to clear a finished session's topic without waiting."""
+        with self._db:
+            return bool(self._db.execute("UPDATE session_topics SET retry_at=? WHERE chat_id=? "
+                                         "AND session_id=? AND status='closed'",
+                                         (time.time(), chat_id, session_id)).rowcount)
+
+    def rebind_topic(self, attempt: int, session_id: str) -> bool:
+        """A resumed session continues the stopped one's conversation in its topic."""
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._db.execute("SELECT chat_id FROM session_topics WHERE attempt_id=? "
+                                   "AND status IN ('closing','closed')", (attempt,)).fetchone()
+            if row is None or self._db.execute("SELECT 1 FROM settings WHERE key=?",
+                                               (f"topic_card:{attempt}",)).fetchone():
+                # Its card is out and the topic may already be deleted in Telegram.
+                return False
+            taken = self._db.execute("SELECT status FROM session_topics WHERE chat_id=? AND session_id=?",
+                                     (row[0], session_id)).fetchone()
+            if taken is not None and taken[0] not in {"rejected", "ended", "deleted"}:
+                return False
+            self._db.execute("DELETE FROM session_topics WHERE chat_id=? AND session_id=?", (row[0], session_id))
+            return bool(self._db.execute("UPDATE session_topics SET session_id=?, status='open', retry_at=NULL "
+                                         "WHERE attempt_id=?", (session_id, attempt)).rowcount)
+
+    def dismissed_topics(self, chat_id: int) -> list[str]:
+        return [str(row[0]) for row in self._db.execute(
+            "SELECT session_id FROM session_topics WHERE chat_id=? AND status='deleted'", (chat_id,))]
+
+    def end_dismissed_topics(self, chat_id: int, stopped: set[str]) -> None:
+        """A topic the owner deleted stays gone only while its session runs."""
+        if not stopped:
+            return
+        with self._db:
+            self._db.executemany("UPDATE session_topics SET status='ended' WHERE chat_id=? "
+                                 "AND session_id=? AND status='deleted'",
+                                 [(chat_id, sid) for sid in stopped])
 
     def begin_topic_rename(self, attempt: int, now: float) -> bool:
         with self._db:

@@ -22,6 +22,8 @@ class TopicDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.topics.enabled = True
         self.info = {"id": "s-one", "active": True, "title": "Первая", "claude": {"status": "busy"}}
         self.bridge._set_live_owners([self.info])
+        # 08.12: a session gets a topic once the owner talks to it.
+        self.bridge.state.set_setting("topic_wanted:s-one", "1")
         self.bot = SimpleNamespace(
             create_forum_topic=AsyncMock(side_effect=[SimpleNamespace(message_thread_id=i) for i in (12, 34)]),
             send_document=AsyncMock(return_value=SimpleNamespace(message_id=72)),
@@ -57,7 +59,7 @@ class TopicDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(send.await_args.kwargs["message_thread_id"], 12)
         self.bot.create_forum_topic.assert_awaited_once_with(chat_id=100, name="Первая")
 
-    async def test_deleted_thread_fallback_and_replacement(self):
+    async def test_owner_deleted_thread_falls_back_and_stays_in_general(self):
         self.bot.send_message.side_effect = [BadRequest("TOPIC_DELETED"), SimpleNamespace(message_id=80),
                                              SimpleNamespace(message_id=81)]
         async def card(text):
@@ -66,10 +68,11 @@ class TopicDeliveryTests(unittest.IsolatedAsyncioTestCase):
         await card("⏸")
         await card("продолжение")
         seen = [call.kwargs for call in self.bot.send_message.await_args_list]
-        self.assertEqual([v.get("message_thread_id") for v in seen], [12, None, 34])
+        # 08.12: a topic the owner deleted is not recreated while the session runs.
+        self.assertEqual([v.get("message_thread_id") for v in seen], [12, None, None])
         self.assertIn("Первая · Claude", seen[1]["text"])
         self.assertIn("⏸", seen[1]["text"])
-        self.assertEqual(self.bot.create_forum_topic.await_count, 2)
+        self.assertEqual(self.bot.create_forum_topic.await_count, 1)
 
     async def test_only_definite_thread_refusal_can_fall_back(self):
         for error in (TimedOut(), NetworkError("connection lost"), BadRequest("bad markup"),
@@ -94,23 +97,36 @@ class TopicDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Первая · Claude", general["text"])
         self.assertEqual(self.bridge.state.topic(100, "s-one")["status"], "closed")
 
-    async def test_final_delivery_reaches_thread_before_completion_notice_and_close(self):
+    async def test_final_delivery_reaches_thread_before_the_card_and_removal(self):
         await self.bridge.topics.thread_for(self.bot, 100, "s-one", "Первая")
         self.bridge._set_live_owners([])
         self.bridge.starling = SimpleNamespace(inspect=AsyncMock(return_value={"active": False}))
-        self.bot.close_forum_topic = AsyncMock()
+        self.bot.delete_forum_topic = AsyncMock()
         item = self.bridge.state.enqueue_delivery("s-one", "final", {})
         await self.bridge._sync_session_topics(self.bot, [])
         self.bot.send_message.assert_not_awaited()
-        self.bot.close_forum_topic.assert_not_awaited()
+        self.bot.delete_forum_topic.assert_not_awaited()
         await self.bridge._session_send(self.bot, "s-one", self.bot.send_message, chat_id=100, text="Ответ")
         self.bridge.state.update_delivery(item, status="sent")
         await self.bridge._sync_session_topics(self.bot, [])
-        self.assertEqual([call.kwargs for call in self.bot.send_message.await_args_list], [
-            {"chat_id": 100, "message_thread_id": 12, "text": "Ответ"},
-            {"chat_id": 100, "message_thread_id": 12, "text": "✓ сессия завершена"},
-        ])
-        self.bot.close_forum_topic.assert_awaited_once_with(chat_id=100, message_thread_id=12)
+        answer, card = [call.kwargs for call in self.bot.send_message.await_args_list]
+        self.assertEqual(answer, {"chat_id": 100, "message_thread_id": 12, "text": "Ответ"})
+        self.assertNotIn("message_thread_id", card)
+        self.assertTrue(card["text"].startswith("✓ Первая · завершена"))
+        self.bot.delete_forum_topic.assert_awaited_once_with(chat_id=100, message_thread_id=12)
+        self.assertEqual(self.bridge.state.topic(100, "s-one")["status"], "ended")
+
+    async def test_large_file_waits_longer_than_the_default_upload_timeout(self):
+        import tempfile
+        from starling.bot import upload_timeout
+        with tempfile.TemporaryDirectory() as tmp:
+            big = Path(tmp) / "book.pdf"
+            big.write_bytes(b"x" * 11_000_000)
+            self.assertAlmostEqual(upload_timeout(big), 170.0)
+            await self.bridge._send_file(self.bot, 100, big, filename="book.pdf", caption="", session_id="s-one")
+            kwargs = self.bot.send_document.await_args.kwargs
+            self.assertEqual((kwargs["read_timeout"], kwargs["write_timeout"]), (170.0, 170.0))
+        self.assertEqual(upload_timeout(Path("/nonexistent")), 60.0)
 
     async def test_media_typing_and_compaction_edit_address(self):
         await self.bridge._send_file(self.bot, 100, Path("result.txt"),

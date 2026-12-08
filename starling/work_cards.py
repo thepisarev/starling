@@ -246,6 +246,10 @@ class WorkActivity:
         stamp = time.monotonic_ns()
         if sid:
             self.owner_at[sid] = stamp
+            # 08.12: a session gets its own topic once the owner talks to it.
+            key = f"topic_wanted:{sid}"
+            if self.bridge.state.get_setting(key) != "1":
+                self.bridge.state.set_setting(key, "1")
         if general:
             self.general_owner_at = stamp
 

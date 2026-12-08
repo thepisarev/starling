@@ -8,8 +8,11 @@ import weakref
 
 from telegram.error import BadRequest, Forbidden, RetryAfter
 
-from .i18n import tr
 from .state import StateStore
+
+# A session stopped while the bridge was down (a reboot, a crash) keeps its
+# topic this long so the owner can continue it in place.
+INTERRUPTED_GRACE = 24 * 3600
 
 
 log = logging.getLogger(__name__)
@@ -29,10 +32,13 @@ def is_topic_rejection(error):
 
 
 class TopicManager:
-    def __init__(self, state: StateStore, reserve=None, *, record_message=None) -> None:
+    def __init__(self, state: StateStore, reserve=None, *, record_message=None, farewell=None) -> None:
         self.state = state
         self._reserve = reserve
         self._record_message = record_message
+        # farewell(bot, chat_id, session_id, row, interrupted=bool) posts the
+        # interrupted notice inside a topic or the ended card in General.
+        self._farewell = farewell
         self.enabled = False
         self.sidebar = False
         self.username = ""
@@ -180,44 +186,77 @@ class TopicManager:
             if active and status == "open":
                 await self._rename(bot, row, self._name(session_id, title))
                 return
-            if not active and status == "closed":
+            if not active:
+                # 08.12: topics show only live conversations. A stop the bridge
+                # saw removes the topic now and leaves a card in General; a stop
+                # found after downtime keeps the topic for INTERRUPTED_GRACE.
+                if status == "open":
+                    if not self.state.set_topic_status(attempt, "open", "closing"):
+                        return
+                    if silent:
+                        if self._farewell is not None and await self._slot(bot, session_id):
+                            try:
+                                await self._farewell(bot, chat_id, session_id, row, interrupted=True)
+                            except Exception as exc:
+                                log.warning("Interrupted notice failed: %s", type(exc).__name__)
+                        self.state.schedule_topic_delete(attempt, time.time() + INTERRUPTED_GRACE)
+                        return
+                    status = "closing"
+                card = True
+                if status == "closing":
+                    self.state.schedule_topic_delete(attempt, time.time())
+                    status = "closed"
+                elif row["retry_at"] is None:
+                    # Closed before 08.12 and already marked finished: no card.
+                    card = False
+                elif time.time() < row["retry_at"]:
+                    return
+                await self._remove(bot, chat_id, session_id, attempt, row["thread_id"], card=card)
                 return
-            if not active and status == "open":
-                if not silent and not await self._slot(bot, session_id):
-                    return
-                if not self.state.set_topic_status(attempt, "open", "closing"):
-                    return
-                if not silent:
-                    # Claim before sending so a lost acknowledgement can't
-                    # announce the same stop again on a later poll or restart.
-                    thread_id = row["thread_id"]
-                    try:
-                        sent = await bot.send_message(**kwargs, text=tr("topic_finished_notice"))
-                    except Exception as exc:
-                        if not is_topic_rejection(exc):
-                            raise
-                        if not await self._slot(bot, session_id):
-                            self.state.set_topic_status(attempt, "closing", "open")
-                            return
-                        self.send_failed(chat_id, row["thread_id"], exc)
-                        thread_id = None
-                        sent = await bot.send_message(chat_id=chat_id, text=tr("session_claude_heading",
-                            title=row["name"], message=tr("topic_finished_notice")))
-                    if self._record_message is not None:
-                        self._record_message(session_id, sent, thread_id=thread_id)
             if not await self._slot(bot, session_id):
                 return
             try:
-                if active:
-                    await self._change_forum_state(bot.reopen_forum_topic, kwargs, "already open")
-                    self.state.set_topic_status(attempt, status, "open")
-                    await self._rename(bot, row, self._name(session_id, title))
-                else:
-                    await self._change_forum_state(bot.close_forum_topic, kwargs, "already closed")
-                    self.state.set_topic_status(attempt, "closing", "closed")
+                await self._change_forum_state(bot.reopen_forum_topic, kwargs, "already open")
+                self.state.set_topic_status(attempt, status, "open")
+                await self._rename(bot, row, self._name(session_id, title))
             except Exception as exc:
                 self.send_failed(chat_id, row["thread_id"], exc)
                 log.warning("Topic lifecycle update deferred: %s", type(exc).__name__)
+
+    async def _remove(self, bot, chat_id, session_id, attempt, thread_id, *, card=True):
+        """Card first, then delete: a lost delete retries without a second card."""
+        marker = f"topic_card:{attempt}"
+        if card and self._farewell is not None and not self.state.get_setting(marker):
+            if not await self._slot(bot, session_id):
+                return
+            # The farewell claims the card right before sending it, so a lost
+            # acknowledgement never posts a second card, while a failure while
+            # building the card (nothing sent) is retried on the next poll.
+            try:
+                await self._farewell(bot, chat_id, session_id, self.state.topic(chat_id, session_id),
+                                     interrupted=False, claim=lambda: self.state.set_setting(marker, "1"))
+            except (BadRequest, Forbidden, RetryAfter) as exc:
+                self.state.clear_setting(marker)
+                log.warning("Ended session card deferred: %s", type(exc).__name__)
+                return
+            except Exception as exc:
+                if not self.state.get_setting(marker):
+                    log.warning("Ended session card not built: %s", type(exc).__name__)
+                    return
+                log.warning("Ended session card outcome unknown: %s", type(exc).__name__)
+        if not await self._slot(bot, session_id):
+            return
+        try:
+            await bot.delete_forum_topic(chat_id=chat_id, message_thread_id=thread_id)
+        except BadRequest as exc:
+            if not any(word in _topic_error(exc) for word in ("not found", "invalid", "deleted")):
+                log.warning("Topic delete deferred: %s", type(exc).__name__)
+                return
+        except Exception as exc:
+            log.warning("Topic delete deferred: %s", type(exc).__name__)
+            return
+        self.state.set_topic_status(attempt, "closed", "ended")
+        self.state.clear_setting(marker)
 
     @staticmethod
     async def _change_forum_state(method, kwargs, already):

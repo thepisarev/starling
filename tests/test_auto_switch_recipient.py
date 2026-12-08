@@ -39,30 +39,34 @@ class AutoSwitchRecipientTests(unittest.IsolatedAsyncioTestCase):
     def owner_wrote(self, session_id, at):
         self.bridge.state.enqueue_attachment_text(session_id, "hi", now=at)
 
-    async def test_only_confirmed_stop_closes_existing_topic_and_resume_reopens_it(self):
+    async def test_only_confirmed_stop_leaves_a_card_and_removes_the_topic(self):
         bridge = self.bridge
         bridge.registry_available = bridge.topics.enabled = True
         bridge.state.set_owner_chat(101)
         attempt = bridge.state.begin_topic(101, "s-old", "matrixbox", time.time())
         bridge.state.finish_topic(attempt, 52)
-        bot = SimpleNamespace(close_forum_topic=AsyncMock(), reopen_forum_topic=AsyncMock(),
+        bot = SimpleNamespace(delete_forum_topic=AsyncMock(), reopen_forum_topic=AsyncMock(),
                               send_message=AsyncMock(), edit_forum_topic=AsyncMock())
         self.set_inspect(return_value={"active": None})
         await bridge._sync_session_topics(bot, [])
-        bot.close_forum_topic.assert_not_awaited()
+        bot.delete_forum_topic.assert_not_awaited()
         self.set_inspect(return_value={"active": False})
         bridge.registry_polled_at += 1
         await bridge._sync_session_topics(bot, [])
         bridge.registry_polled_at += 1
         await bridge._sync_session_topics(bot, [])
-        bot.close_forum_topic.assert_awaited_once_with(chat_id=101, message_thread_id=52)
+        # 08.12: the card goes to General, then the topic is deleted.
         bot.send_message.assert_awaited_once()
+        card = bot.send_message.await_args.kwargs
+        self.assertNotIn("message_thread_id", card)
+        self.assertIn("matrixbox", card["text"])
+        bot.delete_forum_topic.assert_awaited_once_with(chat_id=101, message_thread_id=52)
+        self.assertEqual(bridge.state.topic(101, "s-old")["status"], "ended")
         bridge.registry_polled_at += 1
         await bridge._sync_session_topics(bot, [self.live("s-old")])
-        bot.reopen_forum_topic.assert_awaited_once_with(chat_id=101, message_thread_id=52)
-        self.assertEqual(bridge.state.topic(101, "s-old")["status"], "open")
+        bot.reopen_forum_topic.assert_not_awaited()
 
-    async def test_stopped_during_downtime_closes_silently(self):
+    async def test_stopped_during_downtime_keeps_the_topic_with_a_notice(self):
         bridge = self.bridge
         bridge.registry_available = bridge.topics.enabled = True
         bridge.state.set_owner_chat(101)
@@ -72,10 +76,12 @@ class AutoSwitchRecipientTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(bridge.state.close)
         bridge.registry_available = bridge.topics.enabled = True
         bridge.starling = self.bridge.starling
-        bot = SimpleNamespace(close_forum_topic=AsyncMock(), send_message=AsyncMock())
+        bot = SimpleNamespace(delete_forum_topic=AsyncMock(), send_message=AsyncMock())
         await bridge._sync_session_topics(bot, [])
-        bot.close_forum_topic.assert_awaited_once_with(chat_id=101, message_thread_id=52)
-        bot.send_message.assert_not_awaited()
+        bot.delete_forum_topic.assert_not_awaited()
+        self.assertEqual(bridge.state.topic(101, "s-old")["status"], "closed")
+        bot.send_message.assert_awaited_once()
+        self.assertEqual(bot.send_message.await_args.kwargs["message_thread_id"], 52)
 
     async def test_stop_waits_for_delivery_drain_or_deadline_across_cached_polls(self):
         for index, drain in enumerate((True, False)):
@@ -87,18 +93,27 @@ class AutoSwitchRecipientTests(unittest.IsolatedAsyncioTestCase):
             attempt = bridge.state.begin_topic(101, sid, sid, time.time())
             bridge.state.finish_topic(attempt, 52 + index)
             bridge.registry_polled_at += 1
-            bot = SimpleNamespace(close_forum_topic=AsyncMock(), send_message=AsyncMock())
+            bot = SimpleNamespace(delete_forum_topic=AsyncMock(), send_message=AsyncMock())
             with patch.object(bridge.state, "topic_delivery_pending", side_effect=[True, True, not drain]), \
                     patch("starling.bot.time.monotonic", return_value=100) as clock:
                 await bridge._sync_session_topics(bot, [])
                 clock.return_value = 159
                 await bridge._sync_session_topics(bot, [])
                 bot.send_message.assert_not_awaited()
-                bot.close_forum_topic.assert_not_awaited()
+                bot.delete_forum_topic.assert_not_awaited()
                 clock.return_value = 159 if drain else 160
                 await bridge._sync_session_topics(bot, [])
                 bot.send_message.assert_awaited_once()
-                bot.close_forum_topic.assert_awaited_once()
+                self.assertEqual(bridge.state.topic(101, sid)["status"], "ended")
+
+    async def test_service_session_stays_in_general_until_the_owner_talks(self):
+        bridge = self.bridge
+        bridge.topics.enabled = True
+        self.assertFalse(bridge._topic_wanted("s-timer", None))
+        bridge.work_cards.record_owner_message("s-timer")
+        self.assertTrue(bridge._topic_wanted("s-timer", None))
+        self.assertFalse(bridge._topic_wanted("s-timer", {"status": "deleted"}))
+        self.assertTrue(bridge._topic_wanted("s-old", None))  # the selected recipient
 
     async def test_moves_to_the_session_the_owner_wrote_to_last(self):
         now = time.time()

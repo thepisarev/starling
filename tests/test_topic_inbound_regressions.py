@@ -18,7 +18,7 @@ class TopicInboundRegressions(TopicIntakeFixture):
     async def test_closed_and_unknown_topics_refuse_before_dispatch(self):
         self.bridge.topics.enabled = False
         self.bridge.state.set_topic_status(self.attempt, "open", "closed")
-        for thread, expected in [(70, "завершена"), (99, "Не знаю")]:
+        for thread, expected in [(70, "не запущена"), (99, "Не знаю")]:
             with self.subTest(thread=thread):
                 update = self.update(thread, is_topic_message=True, message_thread_id=thread)
                 for _ in range(2):
