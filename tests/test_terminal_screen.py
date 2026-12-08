@@ -66,7 +66,8 @@ class TerminalScreenTests(unittest.IsolatedAsyncioTestCase):
         raise AssertionError(f"no button {label}")
 
     def query(self):
-        return SimpleNamespace(edit_message_text=AsyncMock(), edit_message_reply_markup=AsyncMock())
+        return SimpleNamespace(edit_message_text=AsyncMock(), edit_message_reply_markup=AsyncMock(),
+                               message=SimpleNamespace(delete=AsyncMock()))
 
     async def press(self, markup, label):
         action, payload = self.payload(markup, label)
@@ -119,11 +120,23 @@ class TerminalScreenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bridge.starling.keys, [])
         self.assertEqual(query.edit_message_text.await_args.args[0], "<pre>new</pre>")
 
-    async def test_close_removes_the_keys_and_sends_nothing(self):
+    async def test_close_deletes_the_screen_and_sends_nothing(self):
+        # 08.12 owner: "close" removes the screen message, not only its keys.
         _, markup = await self.open_screen(["screen"])
         query = await self.press(markup, "Закрыть")
         self.assertEqual(self.bridge.starling.keys, [])
+        query.message.delete.assert_awaited_once()
         query.edit_message_text.assert_not_awaited()
+        query.edit_message_reply_markup.assert_not_awaited()
+
+    async def test_close_drops_the_keys_when_the_screen_cannot_be_deleted(self):
+        from telegram.error import BadRequest
+        _, markup = await self.open_screen(["screen"])
+        action, payload = self.payload(markup, "Закрыть")
+        query = self.query()
+        query.message.delete.side_effect = BadRequest("Message can't be deleted")
+        update = SimpleNamespace(callback_query=query, effective_message=self.message)
+        await self.bridge._screen_callback(update, payload)
         query.edit_message_reply_markup.assert_awaited_once_with(reply_markup=None)
 
     async def test_a_tampered_key_is_refused(self):

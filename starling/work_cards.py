@@ -431,7 +431,7 @@ class WorkActivity:
                 return sid
 
     async def show(self, bot, sid, turn, now):
-        if turn.disabled or now - turn.started < 5:
+        if turn.disabled or now - turn.started < 5 or sid not in self.bot_at:
             return
         bridge = self.bridge
         chat = bridge.config.allowed_user_id
@@ -439,10 +439,17 @@ class WorkActivity:
 
         def current():
             owner = ((bridge.live_owners or {}).get(sid, {}).get("claude") or {})
-            # 08.12: no "a bot message must follow the owner's" anchor. It was
-            # meant to stop a layout jump but hid the draft in the common case:
-            # the owner writes, Claude works, nothing is posted until the end.
-            return (bridge._activity_thread(chat, sid) == thread
+            owner_at = self.owner_at.get(sid, 0)
+            if thread is None:
+                # General is shared by sessions without a topic.
+                owner_at = max(owner_at, self.general_owner_at)
+            # A General receipt cannot anchor a draft in a session topic.
+            # 08.12: kept on purpose. A draft right after the owner's message
+            # makes Telegram jump into its reply layout; removing the anchor
+            # brought the jump back within an hour. Narration between tool
+            # calls now reaches Telegram, so the anchor appears early in a turn.
+            return (self.bot_at[sid].get(thread, 0) > owner_at
+                    and bridge._activity_thread(chat, sid) == thread
                     and self.turns.get(sid) is turn and owner.get("status") == "busy"
                     and owner.get("sessionId") == turn.generation and bridge.registry_available
                     and not bridge.registry_suspended and not bridge.muted()

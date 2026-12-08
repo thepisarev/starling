@@ -7778,6 +7778,13 @@ class Bridge:
             await update.effective_message.reply_text(tr('bridge.control.invalid_key'))
             return
         if payload.get("close"):
+            # 08.12 owner: "close" removes the whole screen, not only its keys.
+            # Telegram refuses deleting old messages; then drop the keys.
+            try:
+                await query.message.delete()
+                return
+            except TelegramError:
+                pass
             try:
                 await query.edit_message_reply_markup(reply_markup=None)
             except BadRequest:

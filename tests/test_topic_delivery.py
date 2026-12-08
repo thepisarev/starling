@@ -155,7 +155,8 @@ class TopicDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.state.finish_topic(attempt, 12)
         turn = WorkTurn("generation", "turn", 1, 5, text="черновик")
         self.bridge.work_cards.turns["s-one"] = turn
-        # 08.12: no anchor; the draft no longer waits for a bot message.
+        await self.bridge.work_cards.show(self.bot, "s-one", turn, 10)
+        self.bot.send_message_draft.assert_not_awaited()
         await self.bridge._send_file(self.bot, self.config.allowed_user_id, Path("result.txt"),
                                      filename="result.txt", caption="Результат", session_id="s-one")
         await self.bridge.work_cards.show(self.bot, "s-one", turn, 10)
