@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def load_hook():
     # У файла нет расширения .py — задаём загрузчик явно.
-    loader = importlib.machinery.SourceFileLoader("starling_hook", str(bridge_script("libexec/starling-hook")))
+    loader = importlib.machinery.SourceFileLoader("starling_hook", str(bridge_script("libexec/kzc-hook")))
     spec = importlib.util.spec_from_loader("starling_hook", loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
@@ -42,7 +42,7 @@ def denial_event(command: str = "ssh host 'systemctl restart x'", description: s
         "tool_input": {"command": command, "description": description, "timeout": 120000},
         "reason": "Blocked by classifier",
         "_bridge_event_id": "11111111-1111-4111-8111-111111111111",
-        "_starling_id": "s-one",
+        "_kzc_id": "s-one",
         "_created_at": time.time(),
     }
 
@@ -175,7 +175,7 @@ class LateRetryTests(unittest.TestCase):
             event = denial_event()
             payloads = self.keyboard_payloads(bridge, event, time.time() + 300)
             allow = payloads["allow"]
-            self.assertEqual(allow["starling_id"], "s-one")
+            self.assertEqual(allow["kzc_id"], "s-one")
             self.assertEqual(allow["approval_key"], events.approval_key(event))
             self.assertIn("теми же аргументами", allow["instruction"])
 

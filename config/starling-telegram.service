@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=%h/.local/share/starling-telegram/app
 EnvironmentFile=%h/.config/starling-telegram/env
-Environment=STARLING_TELEGRAM_DATA_DIR=%h/.local/share/starling-telegram
+Environment=KZC_TELEGRAM_DATA_DIR=%h/.local/share/starling-telegram
 ExecStart=%h/.local/share/starling-telegram/venv/bin/python -m starling
 ExecStopPost=/usr/bin/rm -f %h/.local/share/starling-telegram/enabled
 Restart=on-failure
@@ -30,7 +30,7 @@ PrivateTmp=no
 Environment=TMPDIR=%h/.local/share/starling-telegram/tmp
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%h/.local/state/starling %h/.local/share/starling-telegram %h/workspaces %h/worktrees
+ReadWritePaths=%h/.local/state/kzc %h/.local/share/starling-telegram %h/workspaces %h/worktrees
 RestrictSUIDSGID=yes
 LockPersonality=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

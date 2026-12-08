@@ -6,6 +6,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -14,12 +15,36 @@ import tempfile
 from pathlib import Path
 
 SETTINGS = ".claude/settings.json"
+CLAUDE_MD = ".claude/CLAUDE.md"
 SERVICE = "starling-telegram.service"
 DATA = ".local/share/starling-telegram"
+BOT_ENV = ".config/starling-telegram/env"
+STARLING_LAUNCHER = ".local/bin/starling"
+SESSION_CLI = ".local/bin/kzc"
+SESSION_CLI_WRAPPER = b'#!/bin/sh\nexec "$(dirname -- "$0")/starling" "$@"\n'
+CLAUDE_RULE_BEGIN = b"<!-- starling:begin -->"
+CLAUDE_RULE_END = b"<!-- starling:end -->"
+# A second opener starts its own block. Preserve an earlier unpaired opener.
+CLAUDE_RULE_BLOCK = re.compile(
+    rb"^" + CLAUDE_RULE_BEGIN + rb"\r?\n"
+    rb"(?:(?!" + CLAUDE_RULE_BEGIN + rb"\r?$)[^\n]*\n)*?"
+    rb"^" + CLAUDE_RULE_END + rb"(?:\r?\n|\Z)",
+    re.MULTILINE,
+)
+CLAUDE_RULE_LEAD = {
+    "en": "Give every Bash command a short description",
+    "ru": "Описание (description) у команд Bash пиши по-русски, коротко, как действие",
+}
+CLAUDE_RULE = {
+    "en": CLAUDE_RULE_LEAD["en"] + ' (3–6 words) in English, phrased as an action, '
+          'e.g. "Running the bridge tests". The owner sees it in Telegram as the live status.',
+    "ru": CLAUDE_RULE_LEAD["ru"] + ': «Прогоняет тесты моста». '
+          'Владелец видит его в Telegram как строку статуса.',
+}
 
 
 def hook_command(home: Path, hook: dict) -> str:
-    path = str(home / ".local/libexec/starling-hook")
+    path = str(home / ".local/libexec/kzc-hook")
     # Hooks with args use exec form; shell quoting would become literal bytes.
     return path if "args" in hook else shlex.quote(path)
 
@@ -30,7 +55,7 @@ def hook_paths(template: bytes, home: Path) -> bytes:
         for group in groups:
             for hook in group["hooks"]:
                 if hook.get("args", [])[:3] == ["-S", "-I", "@DISPLAY_HOOK@"]:
-                    hook["args"][2] = str(home / ".local/libexec/starling-display-hook")
+                    hook["args"][2] = str(home / ".local/libexec/kzc-display-hook")
                 if hook["command"] == "@HOOK@":
                     hook["command"] = hook_command(home, hook)
     return (json.dumps(settings, indent=2, ensure_ascii=False) + "\n").encode()
@@ -52,20 +77,26 @@ def merged_settings(path: Path, content: bytes) -> bytes:
         if hook.get("command") == "python3" and hook.get("args", [])[:2] == ["-S", "-I"]
         and len(hook["args"]) == 3
     }
-    legacy_commands = {str(Path(path).with_name("starling-hook")) for path in display_paths}
+    legacy_commands = {str(Path(path).with_name("kzc-hook")) for path in display_paths}
+
+    # Starling 0.11.0 installed its hooks as starling-hook/starling-display-hook;
+    # since 0.11.1 they share the session protocol names with Fleet Marshal.
+    renamed = {"starling-hook", "starling-display-hook"}
 
     def obsolete(event, hook):
         if hook.get("type") != "command":
             return False
         command, args = hook.get("command"), hook.get("args")
+        if any(isinstance(part, str) and Path(part).name in renamed
+               for part in [command, *(args if isinstance(args, list) else [])]):
+            return True
         if command in legacy_commands and args == ["--activity"]:
             return True
         return event == "Stop" and command == "python3" and any(
             args == ["-S", "-I", path, "--work"] for path in display_paths
         )
 
-    for event in ("Stop", "MessageDisplay", "PreToolUse", "PostToolUse", "PostToolUseFailure", "PostToolBatch",
-                  "SubagentStart", "SubagentStop", "TaskCreated", "TaskCompleted"):
+    for event in list(hooks):
         for group in list(hooks.get(event, [])):
             kept = [hook for hook in group.get("hooks", []) if not obsolete(event, hook)]
             if len(kept) != len(group.get("hooks", [])):
@@ -90,17 +121,69 @@ def merged_settings(path: Path, content: bytes) -> bytes:
     return (json.dumps(current, ensure_ascii=False, indent=2) + "\n").encode() if changed else original
 
 
+def claude_rule_language(home: Path) -> str:
+    keys = ("BOT_LANG", "STARLING_LANG")
+    configured = {}
+    path = home / BOT_ENV
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            key, separator, value = line.partition("=")
+            key = key.strip()
+            if separator and key in keys:
+                configured[key] = value.strip().strip("'\"").strip()
+    for key in keys:
+        value = os.environ.get(key) or configured.get(key)
+        if value:
+            return value.strip().lower()
+    return "en"
+
+
+def merged_claude_md(home: Path, original: bytes) -> bytes:
+    unmanaged = CLAUDE_RULE_BLOCK.sub(b"", original)
+    if os.environ.get("STARLING_NO_CLAUDE_MD") == "1":
+        return unmanaged
+
+    # The existing rule can wrap the example onto a second line or mark
+    # `description` as inline code. Compare its directive without formatting.
+    leads = tuple(lead.casefold() for lead in CLAUDE_RULE_LEAD.values())
+    for line in unmanaged.decode("utf-8", errors="replace").splitlines():
+        if " ".join(line.replace("`", "").split()).casefold().startswith(leads):
+            return unmanaged
+
+    language = claude_rule_language(home)
+    rule = CLAUDE_RULE.get(language, CLAUDE_RULE["en"]).encode()
+    block = b"\n".join((CLAUDE_RULE_BEGIN, rule, CLAUDE_RULE_END, b""))
+    existing = CLAUDE_RULE_BLOCK.search(original)
+    if existing:
+        return original[:existing.start()] + block + CLAUDE_RULE_BLOCK.sub(b"", original[existing.end():])
+    # Prepending also preserves a pre-existing file without a final newline.
+    return block + original
+
+
 def plan(home: Path, files: dict) -> list:
+    preserve = {".claude/statusline.sh"}
+    if STARLING_LAUNCHER in files:
+        # Fleet Marshal invokes the same launcher through the shared session CLI.
+        files = {**files, SESSION_CLI: (SESSION_CLI_WRAPPER, 0o755)}
+        # Use the resource limits and tmux configuration of an existing session host.
+        preserve.update((".config/systemd/user/kzc.slice", ".config/kzc/tmux.conf"))
     changes = []
     for relative, (content, mode) in files.items():
         target = home / relative
         if relative == SETTINGS:
             content = merged_settings(target, content)
             mode = (target.stat().st_mode & 0o777) if target.exists() else 0o600
-        if relative == ".claude/statusline.sh" and target.exists():
+        if relative in preserve and target.exists():
             continue
         if not target.is_file() or target.read_bytes() != content or (target.stat().st_mode & 0o777) != mode:
             changes.append((relative, content, mode))
+    target = home / CLAUDE_MD
+    exists = target.exists()
+    original = target.read_bytes() if exists else b""
+    content = merged_claude_md(home, original)
+    if content != original:
+        mode = (target.stat().st_mode & 0o777) if exists else 0o600
+        changes.append((CLAUDE_MD, content, mode))
     return changes
 
 
@@ -167,7 +250,7 @@ def apply(home, files, *, dry_run=False, service=True, files_only=False):
             backup_changes(home, changes)
             pending.touch(mode=0o600)
             install_files(home, changes)
-        for relative in (".local/state/starling", ".config/starling-telegram", f"{DATA}/tmp", "workspaces", "worktrees"):
+        for relative in (".local/state/kzc", ".config/starling-telegram", f"{DATA}/tmp", "workspaces", "worktrees"):
             (home / relative).mkdir(mode=0o700, parents=True, exist_ok=True)
         if files_only:
             return 0

@@ -20,7 +20,7 @@ class WatermarkRevisionTests(unittest.IsolatedAsyncioTestCase):
     file_rows = fixtures.WatermarkSafetyTests.file_rows
 
     def stop(self, text, *, created=None, **extra):
-        return {'_starling_id': 's-live', 'hook_event_name': 'Stop',
+        return {'_kzc_id': 's-live', 'hook_event_name': 'Stop',
                 'session_id': self.path.stem, 'transcript_path': str(self.path),
                 '_created_at': self.now if created is None else created,
                 'last_assistant_message': text, **extra}

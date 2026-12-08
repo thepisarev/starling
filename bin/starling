@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 
 starling_source=${BASH_SOURCE[0]}
-state_root="${STARLING_STATE_DIR:-$HOME/.local/state/starling}"
+state_root="${KZC_STATE_DIR:-$HOME/.local/state/kzc}"
 state_dir="$state_root/sessions"
 socket_dir="$state_root/tmux"
 proc_root=/proc
@@ -11,9 +11,9 @@ archive_dir="$state_root/archive"
 # Память о последней сессии — по окну, а не одна на всю машину.
 # Раньше второе окно перезаписывало её, и первое при обрыве уходило
 # в чужую сессию, выкидывая оттуда живого клиента.
-starling_client=${STARLING_CLIENT:-}
+starling_client=${KZC_CLIENT:-}
 starling_client=${starling_client//[^A-Za-z0-9_-]/}
-starling_machine=${STARLING_MACHINE:-}
+starling_machine=${KZC_MACHINE:-}
 starling_machine=${starling_machine//[^A-Za-z0-9_-]/}
 global_attach_file="$state_root/last-attach"
 # Три слоя памяти: это окно, эта машина, вообще последняя. Без среднего слоя
@@ -21,13 +21,18 @@ global_attach_file="$state_root/last-attach"
 # компьютера, и отбирало бы её у живого окна.
 machine_attach_file="$global_attach_file${starling_machine:+@$starling_machine}"
 last_attach_file="$global_attach_file${starling_client:+.$starling_client}"
-runner="$HOME/.local/libexec/starling-session-run"
-host_file="$HOME/.local/libexec/starling-host.sh"
-if [[ -f "$(dirname "$starling_source")/starling-host.sh" ]]; then
-    host_file="$(dirname "$starling_source")/starling-host.sh"
+runner="$HOME/.local/libexec/kzc-session-run"
+host_file="$HOME/.local/libexec/kzc-host.sh"
+if [[ -f "$(dirname "$starling_source")/kzc-host.sh" ]]; then
+    host_file="$(dirname "$starling_source")/kzc-host.sh"
 fi
 if [[ -f "$host_file" ]]; then
     source "$host_file"
+fi
+# Host profiles may still supply the previous default. Keep explicit custom paths.
+legacy_bridge="$HOME/.local/share/kzc-telegram"
+if [[ "${KZC_TELEGRAM_DATA_DIR:-}" == "$legacy_bridge" ]]; then
+    KZC_TELEGRAM_DATA_DIR="$HOME/.local/share/starling-telegram"
 fi
 workspaces="$HOME/workspaces"
 worktrees="$HOME/worktrees"
@@ -36,7 +41,7 @@ session_claude_args=()
 owner_dir="$state_root/attach-owner"
 # Snapshot-only mode is used by acceptance to observe the live registry without
 # creating directories/locks, changing permissions or archiving owner sessions.
-if [[ "${STARLING_READ_ONLY:-0}" != 1 ]]; then
+if [[ "${KZC_READ_ONLY:-0}" != 1 ]]; then
     mkdir -p "$state_dir" "$socket_dir" "$archive_dir" "$owner_dir"
     chmod 700 "$state_root" "$state_dir" "$socket_dir" "$archive_dir" "$owner_dir"
 fi
@@ -151,7 +156,7 @@ active_ids() {
     for meta in "$state_dir"/*.json; do
         id=$(jq -r .id "$meta")
         valid_session_id "$id" || continue
-        if systemctl --user is-active --quiet "starling-${id}.service"; then
+        if systemctl --user is-active --quiet "kzc-${id}.service"; then
             printf '%s\n' "$id"
         fi
     done
@@ -172,7 +177,7 @@ starling_id_for_registry() {
         if ((step == 0)) && [[ -n "$started" && "$started" != "${fields[19]:-}" ]]; then
             return 1
         fi
-        mapped_id=$(sed -nE 's#.*[/]starling-(s-[A-Za-z0-9._-]+)\.service.*#\1#p' "$proc_root/$pid/cgroup" 2>/dev/null | head -n 1)
+        mapped_id=$(sed -nE 's#.*[/]kzc-(s-[A-Za-z0-9._-]+)\.service.*#\1#p' "$proc_root/$pid/cgroup" 2>/dev/null | head -n 1)
         if valid_session_id "$mapped_id"; then
             printf '%s\n' "$mapped_id"; return 0
         fi
@@ -192,7 +197,7 @@ active_starling_for_claude_session() {
         mapped_id=$(starling_id_for_registry "$registry") || continue
         valid_session_id "$mapped_id" || continue
         [[ "$mapped_id" != "$exclude_id" ]] || continue
-        if systemctl --user is-active --quiet "starling-${mapped_id}.service"; then
+        if systemctl --user is-active --quiet "kzc-${mapped_id}.service"; then
             printf '%s\n' "$mapped_id"
             return 0
         fi
@@ -300,7 +305,7 @@ from pathlib import Path
 
 home, state_root, socket_root, archive_root, mode, *args = sys.argv[1:]
 state_root, socket_root = Path(state_root), Path(socket_root)
-read_only = os.environ.get("STARLING_READ_ONLY") == "1"
+read_only = os.environ.get("KZC_READ_ONLY") == "1"
 if not read_only:
     metadata_lock = (state_root / ".lock").open("a")
     fcntl.flock(metadata_lock, fcntl.LOCK_EX)
@@ -346,12 +351,12 @@ if metadata:
     try:
         result = subprocess.run(
             ["systemctl", "--user", "show", "--property=Id,ActiveState,MemoryCurrent",
-             *["starling-" + sid + ".service" for sid in metadata]],
+             *["kzc-" + sid + ".service" for sid in metadata]],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False)
         for block in result.stdout.split("\n\n"):
             props = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
             unit = props.get("Id", "")
-            if unit.startswith("starling-") and unit.endswith(".service"):
+            if unit.startswith("kzc-") and unit.endswith(".service"):
                 units[unit[4:-8]] = props
     except OSError:
         pass
@@ -440,7 +445,7 @@ if running or mode == "info":
                 continue
         except (OSError, ValueError, IndexError):
             continue
-        match = re.search(r"/starling-(s-[A-Za-z0-9._-]+)\.service(?:/|\n|$)", cgroup)
+        match = re.search(r"/kzc-(s-[A-Za-z0-9._-]+)\.service(?:/|\n|$)", cgroup)
         if match:
             sid = match[1]
         else:
@@ -510,12 +515,12 @@ for sid, data in metadata.items():
                   if isinstance(value, str) and value), data["title"])
     memory = props.get("MemoryCurrent", "")
     memory = int(memory) if memory.isascii() and memory.isdigit() else 0
-    rows.append(dict(data, starlingTitle=data["title"], title=title, serviceState=state,
-                     active=sid in active, unit="starling-" + sid + ".service", memoryBytes=memory,
+    rows.append(dict(data, kzcTitle=data["title"], title=title, serviceState=state,
+                     active=sid in active, unit="kzc-" + sid + ".service", memoryBytes=memory,
                      socket=str(socket_root / (sid + ".sock")), claude=claude))
 
 if mode == "resolve":
-    matches = [row["id"] for row in rows if wanted in row["starlingTitle"] or wanted in row["title"]]
+    matches = [row["id"] for row in rows if wanted in row["kzcTitle"] or wanted in row["title"]]
     if len(matches) != 1:
         fail(("Session not found: " if not matches else "Ambiguous session name: ") + wanted +
              "".join("\n  " + sid for sid in matches))
@@ -586,7 +591,7 @@ prune_stale_metadata() {
         meta=${record#* }
         id=$(basename "$meta" .json)
         valid_session_id "$id" || continue
-        systemctl --user is-active --quiet "starling-${id}.service" && continue
+        systemctl --user is-active --quiet "kzc-${id}.service" && continue
         mode=$(jq -r '.mode // "same-dir"' "$meta" 2>/dev/null || true)
         [[ "$mode" == same-dir ]] || continue
         ((seen+=1))
@@ -649,7 +654,7 @@ cmd_classify_tui() {
 
 require_live_tmux() {
     local id=${1:?session id is required}
-    systemctl --user is-active --quiet "starling-${id}.service" || {
+    systemctl --user is-active --quiet "kzc-${id}.service" || {
         echo "Session is not active: $id" >&2
         return 1
     }
@@ -664,17 +669,17 @@ require_live_tmux() {
 # the pipes are private to this invocation, never a global service/socket.
 # The helper owns no writer lock and the supervisor/reaper bound its lifetime.
 send_python() {
-    if [[ -z "${STARLING_RUNTIME_REQUEST_FD:-}" ]]; then
+    if [[ -z "${KZC_RUNTIME_REQUEST_FD:-}" ]]; then
         command python3 "$@"
         return $?
     fi
     local stream="" rc output errors
     IFS= read -r -d '' stream || true
-    printf '%s\0' "$#" "$@" "${STARLING_READ_ONLY:-}" "${STARLING_STATE_DIR:-}" \
-        "${STARLING_DEADLINE_MONOTONIC:-}" "${STARLING_PROMPT_DEADLINE:-}" "$stream" >&"$STARLING_RUNTIME_REQUEST_FD" || return 65
-    IFS= read -r -d '' rc <&"$STARLING_RUNTIME_RESPONSE_FD" || return 65
-    IFS= read -r -d '' output <&"$STARLING_RUNTIME_RESPONSE_FD" || return 65
-    IFS= read -r -d '' errors <&"$STARLING_RUNTIME_RESPONSE_FD" || return 65
+    printf '%s\0' "$#" "$@" "${KZC_READ_ONLY:-}" "${KZC_STATE_DIR:-}" \
+        "${KZC_DEADLINE_MONOTONIC:-}" "${KZC_PROMPT_DEADLINE:-}" "$stream" >&"$KZC_RUNTIME_REQUEST_FD" || return 65
+    IFS= read -r -d '' rc <&"$KZC_RUNTIME_RESPONSE_FD" || return 65
+    IFS= read -r -d '' output <&"$KZC_RUNTIME_RESPONSE_FD" || return 65
+    IFS= read -r -d '' errors <&"$KZC_RUNTIME_RESPONSE_FD" || return 65
     [[ -z "$output" ]] || printf '%s' "$output"
     [[ -z "$errors" ]] || printf '%s' "$errors" >&2
     [[ "$rc" =~ ^[0-9]+$ ]] || return 65
@@ -686,7 +691,7 @@ persist_delivery_receipt() {
     # Keep both durability barriers in one process. Spawning mktemp/chmod/mv
     # and two Python interpreters per transition dominated short deliveries.
     # Pin the directory so checks, replacement and fsync share one identity.
-    send_python - "$receipt" "$content" "${3:-}" "${STARLING_DELIVERY_ACCEPT_SECONDS:-12}" <<'PYRECEIPT' || return 65
+    send_python - "$receipt" "$content" "${3:-}" "${KZC_DELIVERY_ACCEPT_SECONDS:-12}" <<'PYRECEIPT' || return 65
 import os
 import stat
 import sys
@@ -728,7 +733,7 @@ try:
             # both lower bounds here is conservative: no Enter has been sent.
             wall, mono = time.time(), time.monotonic_ns()
             duration = max(.01, min(12., float(seconds)))
-            parent = float(os.environ.get("STARLING_DEADLINE_MONOTONIC", "inf"))
+            parent = float(os.environ.get("KZC_DEADLINE_MONOTONIC", "inf"))
             duration = min(duration, max(0., parent - 6. - mono / 1e9))
             window = dict(paste_wall=wall, paste_mono=mono,
                           enter_wall=wall, enter_mono=mono,
@@ -766,13 +771,13 @@ bounded_command() {
     python3 -c '
 import os, resource, signal, subprocess, sys, time
 limit, *command = sys.argv[1:]
-limit = min(float(limit), float(os.environ.get("STARLING_DEADLINE_MONOTONIC", "inf"))-time.monotonic())
-if os.environ.get("STARLING_BOUNDED_HOOK") == "1":
-    limit = min(limit, float(os.environ.get("STARLING_PROMPT_DEADLINE", "inf"))/1e9-time.monotonic(),
-                float(os.environ.get("STARLING_DEADLINE_MONOTONIC", "inf"))-6.-time.monotonic())
+limit = min(float(limit), float(os.environ.get("KZC_DEADLINE_MONOTONIC", "inf"))-time.monotonic())
+if os.environ.get("KZC_BOUNDED_HOOK") == "1":
+    limit = min(limit, float(os.environ.get("KZC_PROMPT_DEADLINE", "inf"))/1e9-time.monotonic(),
+                float(os.environ.get("KZC_DEADLINE_MONOTONIC", "inf"))-6.-time.monotonic())
 if limit <= 0:
     sys.exit(65)
-inline = os.environ.get("STARLING_BOUNDED_INLINE") == "1"
+inline = os.environ.get("KZC_BOUNDED_INLINE") == "1"
 pid = 0 if inline else os.fork()
 if pid:
     _, status = os.waitpid(pid, 0)
@@ -786,8 +791,8 @@ os.closerange(3, maximum if maximum != resource.RLIM_INFINITY else 65536)
 signal.signal(signal.SIGALRM, lambda *_: os.killpg(os.getpgrp(), signal.SIGKILL))
 signal.setitimer(signal.ITIMER_REAL, limit)
 # Bounded children own independent lifetimes, never the sender RPC channel.
-os.environ.pop("STARLING_RUNTIME_REQUEST_FD", None)
-os.environ.pop("STARLING_RUNTIME_RESPONSE_FD", None)
+os.environ.pop("KZC_RUNTIME_REQUEST_FD", None)
+os.environ.pop("KZC_RUNTIME_RESPONSE_FD", None)
 try:
     code = subprocess.call(command)
 except OSError:
@@ -799,7 +804,7 @@ sys.exit(code if code >= 0 else 65)
 # The journal may be unavailable during an update. Bound even a stuck hook
 # process independently of its own protocol; never expose subprocess arguments.
 prompt_hook_query() {
-    STARLING_BOUNDED_HOOK=1 bounded_command 2 "$@" || {
+    KZC_BOUNDED_HOOK=1 bounded_command 2 "$@" || {
         echo 'starling: prompt journal query failed' >&2
         return 65
     }
@@ -816,7 +821,7 @@ delivery_before_paste() {
 acquire_delivery_lock() {
     python3 -c '
 import fcntl,os,sys,time
-deadline=min(time.monotonic()+1., float(os.environ.get("STARLING_DEADLINE_MONOTONIC", "inf"))-6.)
+deadline=min(time.monotonic()+1., float(os.environ.get("KZC_DEADLINE_MONOTONIC", "inf"))-6.)
 while True:
     try:
         fcntl.flock(8,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -893,7 +898,7 @@ clear_send_draft() {
 }
 
 send_budget_available() {
-    send_python -c 'import os,sys,time; sys.exit(float(os.environ.get("STARLING_DEADLINE_MONOTONIC", "inf"))-time.monotonic() <= 7.)'
+    send_python -c 'import os,sys,time; sys.exit(float(os.environ.get("KZC_DEADLINE_MONOTONIC", "inf"))-time.monotonic() <= 7.)'
 }
 
 delivery_window_open() {
@@ -907,7 +912,7 @@ send_endpoint_state() {
     local id=$1 status=0 socket
     socket=$(socket_path "$id")
     [[ -S "$socket" ]] || return 3
-    systemctl --user is-active --quiet "starling-${id}.service" || status=$?
+    systemctl --user is-active --quiet "kzc-${id}.service" || status=$?
     case "$status" in 3|4) return 3;; 0) ;; *) return 1;; esac
     python3 - "$socket" <<'PYENDPOINT'
 import errno, socket, sys
@@ -1015,7 +1020,7 @@ cmd_send_recover() {
     fi
     (( ${#ids[@]} )) || return 0
     for id in "${ids[@]}"; do
-        if ! STARLING_SOURCE_ONLY=1 STARLING_BOUNDED_INLINE=${STARLING_RECOVERY_MANAGED:-0} bounded_command 4 bash -c '
+        if ! KZC_SOURCE_ONLY=1 KZC_BOUNDED_INLINE=${KZC_RECOVERY_MANAGED:-0} bounded_command 4 bash -c '
             source "$1"
             exec 8>"$state_dir/.send-${2}.lock"
             flock -xn 8 || exit 1
@@ -1033,7 +1038,7 @@ start_input_watchdog() {
     send_python - "$starling_source" "$1" "$2" "${3:-send}" <<'PYGUARD'
 import os, subprocess, sys
 source, session, operation, kind = sys.argv[1:]
-env = dict(os.environ, STARLING_SOURCE_ONLY="1")
+env = dict(os.environ, KZC_SOURCE_ONLY="1")
 guard = r"""
 import fcntl, os, signal, subprocess, sys, time
 source, session, operation, kind, state = sys.argv[1:]
@@ -1056,7 +1061,7 @@ with open(os.path.join(state, "sessions", ".send-"+session+".lock"), "a") as loc
     # Timeout preserves payload/receipt for explicit recovery. Close releases
     # this lock even when tmux itself is unresponsive.
 """
-state = env.get("STARLING_STATE_DIR", os.path.join(env["HOME"], ".local/state/starling"))
+state = env.get("KZC_STATE_DIR", os.path.join(env["HOME"], ".local/state/kzc"))
 process = subprocess.Popen([sys.executable, "-c", guard, source, session, operation, kind, state],
                            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
@@ -1072,15 +1077,15 @@ supervise_send() {
 import contextlib, fcntl, gc, io, json, math, os, pathlib, re, select, signal, stat, subprocess, sys, time
 source, state, *args = sys.argv[1:]
 try:
-    deadline = float(os.environ.get("STARLING_DEADLINE_MONOTONIC", time.monotonic()+40.))
+    deadline = float(os.environ.get("KZC_DEADLINE_MONOTONIC", time.monotonic()+40.))
     if not math.isfinite(deadline):
         raise ValueError("nonfinite deadline")
 except ValueError:
-    print("STARLING_NOT_SENT: invalid send deadline; prompt was not sent", file=sys.stderr)
+    print("KZC_NOT_SENT: invalid send deadline; prompt was not sent", file=sys.stderr)
     sys.exit(75)
-env = dict(os.environ, STARLING_SEND_WORKER="1", STARLING_DEADLINE_MONOTONIC=str(deadline))
+env = dict(os.environ, KZC_SEND_WORKER="1", KZC_DEADLINE_MONOTONIC=str(deadline))
 if deadline - time.monotonic() <= 6.:
-    print("STARLING_NOT_SENT: send deadline exhausted; prompt was not sent", file=sys.stderr)
+    print("KZC_NOT_SENT: send deadline exhausted; prompt was not sent", file=sys.stderr)
     sys.exit(75)
 # One interpreter serves the small pure Python steps of this invocation.
 # Fork shares imports without another interpreter startup. The helper has its
@@ -1093,8 +1098,8 @@ request_write = fcntl.fcntl(original_request, fcntl.F_DUPFD, 20)
 response_read = fcntl.fcntl(original_response, fcntl.F_DUPFD, 20)
 os.close(original_request)
 os.close(original_response)
-env["STARLING_RUNTIME_REQUEST_FD"] = str(request_write)
-env["STARLING_RUNTIME_RESPONSE_FD"] = str(response_read)
+env["KZC_RUNTIME_REQUEST_FD"] = str(request_write)
+env["KZC_RUNTIME_RESPONSE_FD"] = str(response_read)
 runtime = os.fork()
 if runtime == 0:
     os.setsid()
@@ -1125,7 +1130,7 @@ if runtime == 0:
             if char == b"\0":
                 return data.decode("utf-8")
             data.extend(char)
-    keys = ("STARLING_READ_ONLY", "STARLING_STATE_DIR", "STARLING_DEADLINE_MONOTONIC", "STARLING_PROMPT_DEADLINE")
+    keys = ("KZC_READ_ONLY", "KZC_STATE_DIR", "KZC_DEADLINE_MONOTONIC", "KZC_PROMPT_DEADLINE")
     try:
         while True:
             count = int(field())
@@ -1179,7 +1184,7 @@ if not ready or os.read(ready_read, 1) != b"R":
     try: os.kill(runtime, signal.SIGKILL)
     except ProcessLookupError: pass
     os.waitpid(runtime, 0)
-    print("STARLING_NOT_SENT: send helper unavailable; prompt was not sent", file=sys.stderr)
+    print("KZC_NOT_SENT: send helper unavailable; prompt was not sent", file=sys.stderr)
     sys.exit(75)
 os.close(ready_read)
 runtime_reaped = False
@@ -1213,7 +1218,7 @@ result_fd = fcntl.fcntl(result_write, fcntl.F_DUPFD, 10)
 os.close(result_write)
 result_write = result_fd
 os.set_blocking(result_read, False)
-env["STARLING_SEND_RESULT_FD"] = str(result_write)
+env["KZC_SEND_RESULT_FD"] = str(result_write)
 worker_script = "IFS= read -r -u \"$1\" gate || exit 3; eval \"exec $1<&-\"; shift; exec bash \"$@\""
 process = subprocess.Popen(["bash", "-c", worker_script, "starling-send-worker", str(gate_read), source, "send", *args],
                            env=env, start_new_session=True, pass_fds=(gate_read, result_write, request_write, response_read))
@@ -1272,9 +1277,9 @@ except subprocess.TimeoutExpired:
         uncertain = any(pathlib.Path(state).glob(".send-recovery-*.json"))
     remaining = deadline-2.5-time.monotonic()
     if remaining > 0:
-        recovery_env = dict(env, STARLING_RECOVERY_MANAGED="1", STARLING_DEADLINE_MONOTONIC=str(deadline-2.5))
-        recovery_env.pop("STARLING_RUNTIME_REQUEST_FD", None)
-        recovery_env.pop("STARLING_RUNTIME_RESPONSE_FD", None)
+        recovery_env = dict(env, KZC_RECOVERY_MANAGED="1", KZC_DEADLINE_MONOTONIC=str(deadline-2.5))
+        recovery_env.pop("KZC_RUNTIME_REQUEST_FD", None)
+        recovery_env.pop("KZC_RUNTIME_RESPONSE_FD", None)
         gate_read, gate_write = os.pipe()
         recovery = subprocess.Popen(["bash", "-c", worker_script, "starling-recovery-worker",
                                      str(gate_read), source, "send-recover"], env=recovery_env,
@@ -1293,7 +1298,7 @@ except subprocess.TimeoutExpired:
             recovery.wait()
     print("Send accepted; deadline interrupted housekeeping" if confirmed else
           "Send deadline reached; acceptance is unproven" if uncertain else
-          "STARLING_NOT_SENT: send deadline reached; prompt was not sent", file=sys.stderr)
+          "KZC_NOT_SENT: send deadline reached; prompt was not sent", file=sys.stderr)
     code = 0 if confirmed else 3 if uncertain else 75
 os.close(result_read)
 stop_runtime()
@@ -1315,15 +1320,15 @@ cmd_send() {
     [[ ! -t 0 ]] || { echo "starling send reads the prompt from stdin" >&2; exit 2; }
     local id payload buffer size lock input first_line pasted=0 submitted=0 input_disabled=0 input_watchdog=""
     local payload_sha sha_tail receipt receipt_json receipt_phase pre_marker post_marker pane extra_enters=0 deadline
-    # STARLING_HOOK is for the acceptance stand only; the default is the installed hook.
-    local prompt_hook="${STARLING_HOOK:-$HOME/.local/libexec/starling-hook}" prompt_hash prompt_base claude_id="" ack allow_enters=1
+    # KZC_HOOK is for the acceptance stand only; the default is the installed hook.
+    local prompt_hook="${KZC_HOOK:-$HOME/.local/libexec/kzc-hook}" prompt_hash prompt_base claude_id="" ack allow_enters=1
     local send_pane send_window pane_identity paste_result buffer_loaded=0
     local max_extra_enters=5 locked=0 render_pending=1 prompt_window window_reply recovery_marker recovery_json
     id=$(resolve_id "$*")
     require_live_tmux "$id"
 
     payload=$(mktemp "$state_dir/.send.XXXXXX")
-    buffer="starling-${id}-$$-$RANDOM"
+    buffer="kzc-${id}-$$-$RANDOM"
     lock="$state_dir/.send-${id}.lock"
     cleanup_send() {
         if (( submitted )) && [[ -n "${recovery_marker:-}" ]]; then
@@ -1376,7 +1381,7 @@ cmd_send() {
     acquire_delivery_lock || { echo "Timed out waiting for the send lock; prompt was not sent" >&2; return 3; }
     locked=1
     recover_send_operation "$id" || {
-        echo 'STARLING_NOT_SENT: input recovery is incomplete; prompt was not sent' >&2
+        echo 'KZC_NOT_SENT: input recovery is incomplete; prompt was not sent' >&2
         return 75
     }
     recover_control_operation "$id"
@@ -1385,7 +1390,7 @@ cmd_send() {
     pane_identity=$(tmux -S "$(socket_path "$id")" display-message -p -t main '#{pane_id} #{window_id}') || return 3
     read -r send_pane send_window <<<"$pane_identity"
     [[ "$send_pane" =~ ^%[0-9]+$ && "$send_window" =~ ^@[0-9]+$ ]] || {
-        echo 'STARLING_NOT_SENT: cannot identify Claude pane; prompt was not sent' >&2
+        echo 'KZC_NOT_SENT: cannot identify Claude pane; prompt was not sent' >&2
         return 3
     }
     if [[ -n "$delivery_id" ]]; then
@@ -1418,7 +1423,7 @@ cmd_send() {
                 # A crashed insertion is recovered only by its saved journal
                 # boundary and exact hook evidence, never by session activity.
                 if jq -e '(.prompt_base|type=="number") and (.prompt_sha256|type=="string") and (.prompt_window|type=="object")' "$receipt" >/dev/null; then
-                    ack=$(STARLING_STATE_DIR="$state_root" prompt_hook_query "$prompt_hook" --prompt-ack "$id" "$delivery_id" \
+                    ack=$(KZC_STATE_DIR="$state_root" prompt_hook_query "$prompt_hook" --prompt-ack "$id" "$delivery_id" \
                         "$(jq -r '.prompt_base' "$receipt")" "$(jq -r '.claude_session_id' "$receipt")" \
                         "$(jq -r '.prompt_sha256' "$receipt")" "$(jq -c '.prompt_window' "$receipt")") || ack='{}'
                     if jq -e '.ack_source=="UserPromptSubmit" and (.ack_seq|type=="number")' <<<"$ack" >/dev/null; then
@@ -1457,9 +1462,9 @@ cmd_send() {
         # Version skew fails before touching the composer. Old hooks may exit
         # successfully with {}, so require the protocol and a valid digest.
         if ! prompt_hash=$(prompt_hook_query "$prompt_hook" --prompt-digest <"$payload" |
-            jq -er 'select(.protocol=="starling-prompts-v2") | .transport_sha256 |
+            jq -er 'select(.protocol=="kzc-prompts-v2") | .transport_sha256 |
                     select(type=="string" and test("^[0-9a-f]{64}$"))'); then
-            echo "Installed starling-hook does not support exact prompt acknowledgments; prompt was not sent" >&2
+            echo "Installed kzc-hook does not support exact prompt acknowledgments; prompt was not sent" >&2
             return 3
         fi
         # The journal is scoped to starling, not the registry's latest subprocess.
@@ -1497,16 +1502,16 @@ cmd_send() {
         return 3
     }
     send_budget_available || {
-        echo 'STARLING_NOT_SENT: insufficient send deadline before paste; prompt was not sent' >&2
+        echo 'KZC_NOT_SENT: insufficient send deadline before paste; prompt was not sent' >&2
         return 75
     }
     if [[ -n "$delivery_id" ]]; then
-        prompt_base=$(STARLING_STATE_DIR="$state_root" prompt_hook_query "$prompt_hook" --prompt-journal-base "$id") || {
+        prompt_base=$(KZC_STATE_DIR="$state_root" prompt_hook_query "$prompt_hook" --prompt-journal-base "$id") || {
             echo "Prompt journal is unavailable; prompt was not sent" >&2
             return 3
         }
         send_budget_available || {
-            echo 'STARLING_NOT_SENT: insufficient send deadline before paste; prompt was not sent' >&2
+            echo 'KZC_NOT_SENT: insufficient send deadline before paste; prompt was not sent' >&2
             return 75
         }
         receipt_json=$(jq -c --argjson base "$prompt_base" --arg digest "$prompt_hash" --arg claude "$claude_id" \
@@ -1530,8 +1535,8 @@ cmd_send() {
     paste_result=$(tmux -S "$(socket_path "$id")" if-shell -F -t main \
         "#{&&:#{==:#{pane_id},$send_pane},#{==:#{window_id},$send_window}}" \
         "select-pane -e -t $send_pane ; paste-buffer -p -d -b $buffer -t $send_pane ; select-pane -d -t $send_pane" \
-        'display-message -p STARLING_PANE_CHANGED') || return 3
-    if [[ "$paste_result" == STARLING_PANE_CHANGED ]]; then
+        'display-message -p KZC_PANE_CHANGED') || return 3
+    if [[ "$paste_result" == KZC_PANE_CHANGED ]]; then
         # The tmux false branch proves no paste occurred. Revoke cleanup
         # ownership and restore prepared so the same delivery can retry.
         recovery_json=$(jq -c '.pasting=false | .chip_owned=false' <<<"$recovery_json")
@@ -1540,14 +1545,14 @@ cmd_send() {
             receipt_json=$(jq -c '.phase="prepared"' <<<"$receipt_json")
             persist_delivery_receipt "$receipt" "$receipt_json" || return 65
         fi
-        echo 'STARLING_NOT_SENT: active Claude pane changed; prompt was not sent' >&2
+        echo 'KZC_NOT_SENT: active Claude pane changed; prompt was not sent' >&2
         return 3
     fi
     pasted=1
     # Claude's paste widget is asynchronous. An Enter in the same render tick
     # can be discarded before the chip/composer owns the new payload. Give the
     # exact staged input a bounded head start, then submit it.
-    sleep "${STARLING_PASTE_READY_DELAY:-0.50}" 8>&-
+    sleep "${KZC_PASTE_READY_DELAY:-0.50}" 8>&-
     if [[ -n "$delivery_id" ]]; then
         window_reply=$(persist_delivery_receipt "$receipt" "$receipt_json" enter-window) || return 65
         read -r deadline prompt_window <<<"$window_reply"
@@ -1561,7 +1566,7 @@ cmd_send() {
     # The paste widget must render before any corrective screen inspection.
     # The journal still takes precedence over every screen-based decision.
     if [[ -z "$delivery_id" ]]; then
-        sleep "${STARLING_PASTE_SUBMIT_DELAY:-0.35}" 8>&-
+        sleep "${KZC_PASTE_SUBMIT_DELAY:-0.35}" 8>&-
         # A wrapped chip is still a chip: never require `❯` and the marker to be on
         # one captured line. One extra Enter is allowed only while this exact paste
         # chip is visible. Unknown numbered/modal screens never receive a key.
@@ -1584,7 +1589,7 @@ cmd_send() {
         # Without this pause a stale render can make us queue another Enter after
         # the prompt was already accepted.
         if (( extra_enters )); then
-            sleep "${STARLING_PASTE_RETRY_DELAY:-0.35}" 8>&-
+            sleep "${KZC_PASTE_RETRY_DELAY:-0.35}" 8>&-
         fi
 
     fi
@@ -1592,7 +1597,7 @@ cmd_send() {
     if [[ -n "$delivery_id" ]]; then
         while delivery_window_open "$deadline"; do
             # Evidence is checked before any screen heuristic or corrective key.
-            if ! ack=$(STARLING_STATE_DIR="$state_root" STARLING_PROMPT_DEADLINE="$deadline" prompt_hook_query "$prompt_hook" --prompt-ack "$id" "$delivery_id" \
+            if ! ack=$(KZC_STATE_DIR="$state_root" KZC_PROMPT_DEADLINE="$deadline" prompt_hook_query "$prompt_hook" --prompt-ack "$id" "$delivery_id" \
                 "$prompt_base" "$claude_id" "$prompt_hash" "$prompt_window"); then
                 ack='{}'
                 # A failed evidence query cannot justify another key. Keep
@@ -1607,7 +1612,7 @@ cmd_send() {
                 # Hook evidence needs no render wait. Corrective screen/key
                 # decisions still wait at least the configured render delay.
                 if (( render_pending )); then
-                    sleep "${STARLING_PASTE_SUBMIT_DELAY:-0.35}" 8>&-
+                    sleep "${KZC_PASTE_SUBMIT_DELAY:-0.35}" 8>&-
                     render_pending=0
                 fi
                 pane=$(tmux -S "$(socket_path "$id")" capture-pane -p -J -t "$send_pane" 2>/dev/null || true)
@@ -1627,7 +1632,7 @@ cmd_send() {
                         send-keys -t "$send_pane" Enter \; select-pane -d -t "$send_pane"
                 fi
             fi
-            sleep "${STARLING_PASTE_RETRY_DELAY:-0.35}" 8>&-
+            sleep "${KZC_PASTE_RETRY_DELAY:-0.35}" 8>&-
         done
         if (( ! submitted )); then
             echo "Claude did not acknowledge this exact prompt through UserPromptSubmit; acceptance is unproven" >&2
@@ -1644,8 +1649,8 @@ cmd_send() {
     fi
     recovery_json=$(jq -c '.pasting=false | .chip_owned=false' <<<"$recovery_json")
     persist_delivery_receipt "$recovery_marker" "$recovery_json" || return 65
-    if [[ -z "$delivery_id" && -n "${STARLING_SEND_RESULT_FD:-}" ]]; then
-        printf A >&"$STARLING_SEND_RESULT_FD"
+    if [[ -z "$delivery_id" && -n "${KZC_SEND_RESULT_FD:-}" ]]; then
+        printf A >&"$KZC_SEND_RESULT_FD"
     fi
     if [[ -n "$delivery_id" ]]; then
         post_marker=$(delivery_marker_json "$id" 2>/dev/null) || post_marker='{}'
@@ -1990,7 +1995,7 @@ recover_control_operation() {
     # the same recovery, before a new sender can overwrite the old ownership.
     local id=${1:?} expected=${2-} clear_draft=${3:-1} strict=${4:-0} socket owner prior command action=clear
     socket=$(socket_path "$id")
-    owner=$(tmux -S "$socket" show-options -pqv -t main @starling_control_operation 2>/dev/null) || {
+    owner=$(tmux -S "$socket" show-options -pqv -t main @kzc_control_operation 2>/dev/null) || {
         (( strict )) && return 1
         return 0
     }
@@ -1998,7 +2003,7 @@ recover_control_operation() {
     prior=${owner%:pasted}
     [[ -z "$expected" || "$prior" == "$expected" ]] || return 0
     if [[ "$owner" == *:pasted && "$clear_draft" == 1 ]]; then
-        command=$(tmux -S "$socket" show-options -pqv -t main @starling_control_command 2>/dev/null || true)
+        command=$(tmux -S "$socket" show-options -pqv -t main @kzc_control_command 2>/dev/null || true)
         # Enter or C-u may already have been consumed when the sender died,
         # before it removed :pasted. With a framed empty composer and no
         # modal/menu, only metadata cleanup remains; never send another key.
@@ -2017,8 +2022,8 @@ recover_control_operation() {
         fi
     fi
     tmux -S "$socket" select-pane -e -t main \; \
-        set-option -pu -t main @starling_control_operation \; \
-        set-option -pu -t main @starling_control_command >/dev/null 2>&1 || {
+        set-option -pu -t main @kzc_control_operation \; \
+        set-option -pu -t main @kzc_control_command >/dev/null 2>&1 || {
         (( strict )) && return 1
         true
     }
@@ -2110,8 +2115,8 @@ cmd_control_send() {
     flock -x 8
     locked=1
     recover_control_operation "$id"
-    tmux -S "$socket" set-option -p -t main @starling_control_operation "$operation" \; \
-        set-option -p -t main @starling_control_command "$command" || return 3
+    tmux -S "$socket" set-option -p -t main @kzc_control_operation "$operation" \; \
+        set-option -p -t main @kzc_control_command "$command" || return 3
     control_send_barrier "$id" "$operation" create || return 3
     input_watchdog=$(start_input_watchdog "$id" "$operation" control) || return 3
     tmux -S "$socket" select-pane -d -t main || return 3
@@ -2123,10 +2128,10 @@ cmd_control_send() {
     # Empty input is proven and client input is disabled. Record the paste
     # intent in the same tmux queue before inserting, so SIGKILL cannot leave
     # an inserted command that recovery still mistakes for a pre-paste draft.
-    tmux -S "$socket" set-option -p -t main @starling_control_operation "$operation:pasted" \; \
+    tmux -S "$socket" set-option -p -t main @kzc_control_operation "$operation:pasted" \; \
         select-pane -e -t main \; paste-buffer -p -d -b "$buffer" -t main \; \
         select-pane -d -t main || return 3
-    delay=${STARLING_CONTROL_SUBMIT_DELAY:-2}
+    delay=${KZC_CONTROL_SUBMIT_DELAY:-2}
     # A killed sender must not leave a foreground sleep holding its lock.
     sleep "$delay" 8>&-
     if [[ "$cleanup_action" == clear-compact ]]; then
@@ -2172,7 +2177,7 @@ cmd_question_popup() {
     client=$(tmux -S "$socket" list-clients -F '#{client_name}' 2>/dev/null | head -n 1 || true)
     [[ -n "$client" ]] || { echo "NO_CLIENT"; return 3; }
 
-    data_dir=${STARLING_TELEGRAM_DATA_DIR:-$HOME/.local/share/starling-telegram}
+    data_dir=${KZC_TELEGRAM_DATA_DIR:-$HOME/.local/share/starling-telegram}
     question="$data_dir/questions/$event_id.json"
     marker="$data_dir/popups/$event_id.lock"
     [[ -f "$question" && ! -L "$question" ]] || { echo "Question payload is unavailable" >&2; return 4; }
@@ -2189,15 +2194,15 @@ cmd_question_popup() {
         return 0
     fi
     chmod 600 "$marker"
-    helper=${STARLING_QUESTION_HELPER:-$data_dir/app/starling-question-tmux}
-    python=${STARLING_QUESTION_PYTHON:-$data_dir/venv/bin/python}
+    helper=${KZC_QUESTION_HELPER:-$data_dir/app/starling-question-tmux}
+    python=${KZC_QUESTION_PYTHON:-$data_dir/venv/bin/python}
     [[ -x "$helper" && -x "$python" ]] || {
         rm -f "$marker"
         echo "Question popup helper is not installed" >&2
         return 4
     }
     printf -v popup_cmd '%q %q=%q %q=%q %q %q' /usr/bin/env \
-        STARLING_TELEGRAM_DATA_DIR "$data_dir" PYTHONPATH "$data_dir/app" "$python" "$helper"
+        KZC_TELEGRAM_DATA_DIR "$data_dir" PYTHONPATH "$data_dir/app" "$python" "$helper"
     printf -v popup_cmd '%s %q' "$popup_cmd" "$event_id"
     # display-popup remains attached until its command exits. A tiny
     # double-fork launcher detaches it completely, so no inherited pipe keeps
@@ -2662,7 +2667,7 @@ pane_is_hook_wait() {
 
 session_has_pending_hook() {
     local id=${1:?session id is required} data_dir question payload
-    data_dir=${STARLING_TELEGRAM_DATA_DIR:-$HOME/.local/share/starling-telegram}
+    data_dir=${KZC_TELEGRAM_DATA_DIR:-$HOME/.local/share/starling-telegram}
     [[ -d "$data_dir/questions" ]] || return 1
     shopt -s nullglob
     for question in "$data_dir/questions"/*.json; do
@@ -2784,7 +2789,7 @@ classify_tui_json() {
             jq -r '[.active, (.claude.status // "none"), (.claude.waitingFor | tojson)] | join("\t")' <<<"$2"
         )
     else
-        systemctl --user is-active --quiet "starling-${id}.service" && service_active=true
+        systemctl --user is-active --quiet "kzc-${id}.service" && service_active=true
     fi
     if [[ -z "$socket" || "$service_active" != true ]] \
         || [[ ! -S "$socket" ]] \
@@ -2926,7 +2931,7 @@ cmd_resume_choice() {
                 expected=$((selected - 1))
             fi
             tmux -S "$socket" send-keys -t main "$direction"
-            sleep "${STARLING_RESUME_KEY_DELAY:-0.10}"
+            sleep "${KZC_RESUME_KEY_DELAY:-0.10}"
             pane=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null || true)
             if ! selected=$(resume_choice_index "$pane") || [[ "$selected" != "$expected" ]]; then
                 echo "Refusing resume choice: the dialog changed while moving selection" >&2
@@ -2936,7 +2941,7 @@ cmd_resume_choice() {
         done
         # The idle dialog ignores Enter for a second after it appears, so a
         # keystroke meant for the composer cannot pick an option by accident.
-        [[ "$kind" == idle ]] && sleep "${STARLING_RESUME_GRACE_SECONDS:-1.2}"
+        [[ "$kind" == idle ]] && sleep "${KZC_RESUME_GRACE_SECONDS:-1.2}"
         # Re-read immediately before Enter.  Even after a safe navigation key,
         # a human tmux client or a new Claude frame may have changed the pane.
         pane=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null || true)
@@ -2948,9 +2953,9 @@ cmd_resume_choice() {
         tmux -S "$socket" send-keys -t main Enter
     fi
 
-    deadline=$((SECONDS + ${STARLING_RESUME_CONFIRM_SECONDS:-3}))
+    deadline=$((SECONDS + ${KZC_RESUME_CONFIRM_SECONDS:-3}))
     while (( SECONDS <= deadline )); do
-        sleep "${STARLING_RESUME_POLL_SECONDS:-0.10}"
+        sleep "${KZC_RESUME_POLL_SECONDS:-0.10}"
         pane=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null || true)
         if ! pane_is_resume_choice "$pane"; then
             # "Your unsent message will still be there after you answer": the
@@ -2984,7 +2989,7 @@ cmd_focus_composer() {
     lock="$state_dir/.send-${id}.lock"
     exec 8>"$lock"
     flock -x 8
-    for (( step = 0; step <= ${STARLING_FOCUS_MAX_STEPS:-8}; step++ )); do
+    for (( step = 0; step <= ${KZC_FOCUS_MAX_STEPS:-8}; step++ )); do
         pane=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null || true)
         if ! pane_tasks_focus "$pane" >/dev/null; then
             if current_input_text "$id" >/dev/null 2>&1; then
@@ -2996,14 +3001,14 @@ cmd_focus_composer() {
             flock -u 8
             return 65
         fi
-        (( step < ${STARLING_FOCUS_MAX_STEPS:-8} )) || break
+        (( step < ${KZC_FOCUS_MAX_STEPS:-8} )) || break
         tmux -S "$socket" send-keys -t main Up
         # A slow redraw must not earn another Up: on the composer an extra Up
         # recalls prompt history. Wait for the frame to change (bounded); an
         # unchanged frame stops here instead of pressing again.
         local waited=0 after=$pane
-        while [[ "$after" == "$pane" ]] && (( waited < ${STARLING_FOCUS_REDRAW_STEPS:-15} )); do
-            sleep "${STARLING_FOCUS_KEY_DELAY:-0.1}"
+        while [[ "$after" == "$pane" ]] && (( waited < ${KZC_FOCUS_REDRAW_STEPS:-15} )); do
+            sleep "${KZC_FOCUS_KEY_DELAY:-0.1}"
             after=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null || true)
             waited=$((waited + 1))
         done
@@ -3075,7 +3080,7 @@ cmd_model_switch_choice() {
             expected=$((selected - 1))
         fi
         tmux -S "$socket" send-keys -t main "$direction"
-        sleep "${STARLING_MODEL_SWITCH_KEY_DELAY:-0.10}"
+        sleep "${KZC_MODEL_SWITCH_KEY_DELAY:-0.10}"
         pane=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null || true)
         if ! state=$(model_switch_choice_fields "$pane"); then
             echo "Refusing model switch: the dialog changed while moving selection" >&2
@@ -3109,7 +3114,7 @@ cmd_model_switch_choice() {
     local attempt=0
     while (( attempt < 20 )); do
         ((attempt+=1))
-        sleep "${STARLING_MODEL_SWITCH_CONFIRM_POLL:-0.10}"
+        sleep "${KZC_MODEL_SWITCH_CONFIRM_POLL:-0.10}"
         pane=$(tmux -S "$socket" capture-pane -p -J -t main 2>/dev/null || true)
         if ! state=$(model_switch_choice_fields "$pane"); then
             flock -u 8
@@ -3138,8 +3143,8 @@ cmd_key() {
         Escape|Enter|Up|Down|Tab|[1-9]) ;;
         *) echo "Unsupported control key: $key" >&2; return 2 ;;
     esac
-    if [[ "$mode" == waiting-key && -z "${STARLING_WAITING_TOKEN:-}" ]]; then
-        echo 'Missing STARLING_WAITING_TOKEN for waiting-key' >&2
+    if [[ "$mode" == waiting-key && -z "${KZC_WAITING_TOKEN:-}" ]]; then
+        echo 'Missing KZC_WAITING_TOKEN for waiting-key' >&2
         return 2
     fi
     local id lock snapshot state token
@@ -3159,7 +3164,7 @@ cmd_key() {
             else .class end
         ' <<<"$state") || return 69
         [[ "$token" != unreadable ]] || return 69
-        if [[ "$token" != waiting:* || "$token" != "$STARLING_WAITING_TOKEN" ]]; then
+        if [[ "$token" != waiting:* || "$token" != "$KZC_WAITING_TOKEN" ]]; then
             echo 'Registry-only waiting screen changed' >&2
             return 65
         fi
@@ -3182,8 +3187,8 @@ check_choice_state() {
 choice_snapshot() {
     local snapshot
     snapshot=$(session_json "$1") || return 69
-    if [[ -n "${STARLING_WAITING_REGISTRY_EPOCH:-}" ]] && ! jq -e \
-        --argjson expected "$STARLING_WAITING_REGISTRY_EPOCH" '
+    if [[ -n "${KZC_WAITING_REGISTRY_EPOCH:-}" ]] && ! jq -e \
+        --argjson expected "$KZC_WAITING_REGISTRY_EPOCH" '
         (.claude.sessionId // "") == $expected[0] and
         ($expected[1] == "" or
          (.claude.status == "waiting" and (.claude.statusUpdatedAt // "") == $expected[1]))
@@ -3485,7 +3490,7 @@ cmd_new() {
         '{id:$id,title:$title,project:$project,source:$source,workdir:$workdir,branch:$branch,baseRef:$baseRef,baseSha:$baseSha,sourceHeadSha:$sourceHeadSha,mode:$mode,created:$created,client_session:$clientSession}' \
         >"$state_dir/$id.json"
 
-    # Memory is intentionally limited only by the parent starling.slice. This lets
+    # Memory is intentionally limited only by the parent kzc.slice. This lets
     # one or two busy sessions use the whole protected Claude pool instead of
     # throttling each session independently.
     local extra_env=()
@@ -3493,8 +3498,8 @@ cmd_new() {
         extra_env+=(--setenv="$host_client_variable=$client_session")
     fi
     if ! systemd-run --user \
-        --unit="starling-$id" \
-        --slice=starling.slice \
+        --unit="kzc-$id" \
+        --slice=kzc.slice \
         --collect \
         --description="Claude CLI: $title" \
         --property=Type=simple \
@@ -3503,8 +3508,8 @@ cmd_new() {
         --property=CPUWeight=100 \
         --property=IOWeight=100 \
         --property=TasksMax=512 \
-        --setenv="STARLING_STATE_DIR=$state_root" \
-        --setenv="STARLING_CLAUDE_BIN=${STARLING_CLAUDE_BIN:-$HOME/.local/bin/claude}" \
+        --setenv="KZC_STATE_DIR=$state_root" \
+        --setenv="KZC_CLAUDE_BIN=${KZC_CLAUDE_BIN:-$HOME/.local/bin/claude}" \
         ${extra_env[@]+"${extra_env[@]}"} \
         "$runner" "$id" "$workdir" "${session_claude_args[@]}"; then
         rm -f "$state_dir/$id.json"
@@ -3518,8 +3523,8 @@ cmd_new() {
     done
     if ! tmux -S "$(socket_path "$id")" has-session -t main >/dev/null 2>&1; then
         echo "Session failed to create: $id" >&2
-        systemctl --user status "starling-${id}.service" --no-pager -n 30 >&2 || true
-        systemctl --user stop "starling-${id}.service" >/dev/null 2>&1 || true
+        systemctl --user status "kzc-${id}.service" --no-pager -n 30 >&2 || true
+        systemctl --user stop "kzc-${id}.service" >/dev/null 2>&1 || true
         rm -f "$state_dir/$id.json" "$(socket_path "$id")"
         rollback_new_worktree
         exit 1
@@ -3595,7 +3600,7 @@ cmd_run() {
     # там человек идёт к списку бесед и ждёт выбора, а не готового окна.
     if (( ! force_new )) \
         && ! wants_session_choice "${args[@]-}" \
-        && [[ "${STARLING_ALLOW_SECOND:-0}" != "1" ]] \
+        && [[ "${KZC_ALLOW_SECOND:-0}" != "1" ]] \
         && interactive_human
     then
         mapfile -t live < <(live_sessions_for_dir "$PWD")
@@ -3730,12 +3735,12 @@ cmd_attach() {
     find "$owner_dir" -maxdepth 1 -name '.pick.*' -mmin +60 -delete 2>/dev/null || true
     pick_marker=$(mktemp "$owner_dir/.pick.XXXXXX")
     id=""
-    if [[ "$mode" != manual ]] || [[ "${STARLING_REATTACH:-0}" == "1" && $# -eq 0 ]]; then
+    if [[ "$mode" != manual ]] || [[ "${KZC_REATTACH:-0}" == "1" && $# -eq 0 ]]; then
         # Память трёхслойная: это окно, эта машина, вообще последняя.
         for tmp in "$last_attach_file" "$machine_attach_file" "$global_attach_file"; do
             [[ -r "$tmp" ]] || continue
             id=$(<"$tmp")
-            if valid_session_id "$id" && systemctl --user is-active --quiet "starling-${id}.service"; then
+            if valid_session_id "$id" && systemctl --user is-active --quiet "kzc-${id}.service"; then
                 break
             fi
             id=""
@@ -3784,7 +3789,7 @@ cmd_attach() {
         fi
     fi
 
-    systemctl --user is-active --quiet "starling-${id}.service" || { echo "Session is not active: $id" >&2; exit 1; }
+    systemctl --user is-active --quiet "kzc-${id}.service" || { echo "Session is not active: $id" >&2; exit 1; }
 
     # Между решением и отцеплением сессию могли занять руками. Для
     # неосознанного подключения это повод отступить, а не выбить человека.
@@ -3840,7 +3845,7 @@ raise SystemExit(0 if s.strip() and len(s.encode())<=120 and not bad and not sec
 cmd_stop() {
     local id
     id=$(resolve_id "$*")
-    systemctl --user stop "starling-${id}.service"
+    systemctl --user stop "kzc-${id}.service"
     echo "Stopped: $id"
 }
 
@@ -3866,7 +3871,7 @@ cmd_doctor() {
     while IFS= read -r id; do
         [[ -n "$id" ]] || continue
         socket=$(socket_path "$id")
-        memory=$(systemctl --user show "starling-${id}.service" -p MemoryCurrent --value 2>/dev/null || echo 0)
+        memory=$(systemctl --user show "kzc-${id}.service" -p MemoryCurrent --value 2>/dev/null || echo 0)
         if [[ ! -S "$socket" ]] || ! tmux -S "$socket" has-session -t main >/dev/null 2>&1; then
             echo "  FAIL $id: unit active, but tmux socket/session is unavailable"
             failures=$((failures + 1))
@@ -3939,8 +3944,8 @@ cmd_bot() {
     esac
 }
 
-if [[ ${STARLING_SOURCE_ONLY:-0} == 1 ]]; then
-    # Test hook: STARLING_SOURCE_ONLY is meaningful only when this file is sourced.
+if [[ ${KZC_SOURCE_ONLY:-0} == 1 ]]; then
+    # Test hook: KZC_SOURCE_ONLY is meaningful only when this file is sourced.
     return 0
 fi
 
@@ -3954,7 +3959,7 @@ case "$cmd" in
     inspect) cmd_inspect "$@" ;;
     classify-tui) cmd_classify_tui "$@" ;;
     send)
-        if [[ ${STARLING_SEND_WORKER:-0} == 1 ]]; then cmd_send "$@"; else supervise_send "$@"; fi ;;
+        if [[ ${KZC_SEND_WORKER:-0} == 1 ]]; then cmd_send "$@"; else supervise_send "$@"; fi ;;
     send-recover) cmd_send_recover "$@" ;;
     auto-mode-not-now) cmd_auto_mode_not_now "$@" ;;
     resume-choice) cmd_resume_choice "$@" ;;

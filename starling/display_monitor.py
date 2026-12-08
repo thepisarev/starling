@@ -121,7 +121,7 @@ def parser_self_check() -> bool:
             key = hashlib.sha256(b"probe").hexdigest()[:16]
             frame = directory / f"1-{key}-probe.json"
             frame.write_text(json.dumps({
-                "_created_at": 1, "_starling_id": "probe", "session_id": "generation",
+                "_created_at": 1, "_kzc_id": "probe", "session_id": "generation",
                 "hook_event_name": "MessageDisplay", "turn_id": "turn",
                 "index": 0, "final": True, "delta": "ok", "message_id": "message",
             }))

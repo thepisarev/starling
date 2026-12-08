@@ -19,10 +19,21 @@ from .events import EVENT_ID_RE, redact
 from .i18n import tr
 from .starling import claude_is_free
 from .outbound import ActivityFrameSkipped
-from .work_events import BACKGROUND_TOOLS, TASK, TOOL, describe_step, read_events
+from .work_events import BACKGROUND_TOOLS, TASK, TASK_TOOLS, TOOL, describe_step, format_step, read_events
 
 PULSE = "·✢✷✶✻✽"  # 07.12: ✳ (U+2733) turns into a green emoji on iPhone
+PULSE_PLACEHOLDER = "✻"  # shown only where the animated custom emoji cannot be
 STATUS_LIMIT = 60
+ACTION_DELAY = 5
+
+
+@dataclass
+class RunningStep:
+    ident: str
+    started: float
+    label: str
+    described: bool
+    action: str = ""
 
 
 @dataclass
@@ -34,6 +45,11 @@ class WorkTurn:
     draft_id: int = field(default_factory=lambda: uuid.uuid4().int % (2**31 - 1) + 1)
     agents: dict = field(default_factory=dict)
     running: deque = field(default_factory=lambda: deque(maxlen=256))
+    latest_tool: RunningStep | None = None
+    task_titles: dict = field(default_factory=dict)
+    active_task: tuple | None = None
+    todo_title: tuple = ("", "")
+    step_from_task: bool = False
     step: str = ""
     text: str = ""
     pulse: int = 0
@@ -41,6 +57,107 @@ class WorkTurn:
     sent_at: float = -math.inf
     previous: str = ""
     disabled: bool = False
+
+    def task_step(self, token):
+        if self.active_task == ("todo", ""):
+            subject, active_form = self.todo_title
+        else:
+            subject, active_form = self.task_titles.get(self.active_task, ("", ""))
+        return format_step("command", active_form, token) or format_step("command", subject, token)
+
+    def observe_task(self, row, token):
+        kind = row["hook_event_name"]
+        if kind == "TaskCreated":
+            key = ("task", row["task_id"])
+            subject, active_form = self.task_titles.get(key, ("", ""))
+            self.task_titles[key] = (subject or row["target"], active_form)
+        elif kind == "TaskCompleted":
+            if self.active_task == ("task", row["task_id"]):
+                self.active_task = None
+        elif row.get("tool_name") == "TodoWrite":
+            if "tasks" not in row:
+                return
+            if self.active_task == ("todo", ""):
+                self.active_task = None
+            for task in row["tasks"]:
+                if task.get("task_status") == "in_progress":
+                    self.todo_title = (task.get("task_subject", ""), task.get("task_active_form", ""))
+                    self.active_task = ("todo", "")
+        elif task_id := row.get("task_id"):
+            key = ("task", task_id)
+            subject, active_form = self.task_titles.get(key, ("", ""))
+            self.task_titles[key] = (row.get("task_subject", subject), row.get("task_active_form", active_form))
+            if row.get("task_status") == "in_progress":
+                self.active_task = key
+            elif row.get("task_status") == "completed" and self.active_task == key:
+                self.active_task = None
+        if self.latest_tool and not self.latest_tool.described:
+            label = self.task_step(token)
+            if label or self.step_from_task:
+                self.latest_tool.label = self.step = label
+                self.step_from_task = bool(label)
+        elif self.step_from_task:
+            self.step = self.task_step(token)
+            self.step_from_task = bool(self.step)
+
+    def promote_action(self, elapsed):
+        tool = self.latest_tool
+        if tool and tool.action and not tool.label and elapsed > ACTION_DELAY:
+            self.step = tool.label = tool.action
+            self.step_from_task = False
+
+    def observe_tool(self, row, token):
+        self.text = ""
+        kind = row["hook_event_name"]
+        ident = row.get("tool_use_id") or row["tool_name"]
+        label = describe_step(row, token)
+        failed = kind == "PostToolUseFailure" or row.get("result") == "err"
+        if kind == "PreToolUse":
+            if self.latest_tool:
+                self.promote_action(self.last - self.latest_tool.started)
+            from_task = not label and row["tool_name"] == "Bash"
+            if from_task:
+                label = self.task_step(token)
+            action = format_step("command", row.get("tool_action", ""), token) if from_task else ""
+            tool = RunningStep(ident, self.last, label, not from_task, action)
+            self.running.append(tool)
+            self.latest_tool = tool
+            if label:
+                self.step = label
+                self.step_from_task = from_task
+            return
+
+        tool = None
+        for index, running in enumerate(self.running):
+            if running.ident == ident:
+                tool = running
+                del self.running[index]
+                break
+        if tool is not None and tool is self.latest_tool:
+            duration = row.get("duration_ms")
+            elapsed = self.last - tool.started if duration is None else duration / 1000
+            if not tool.described and label not in ("", "✗"):
+                tool.label = label
+                if not failed:
+                    self.step = label
+                    self.step_from_task = False
+            else:
+                self.promote_action(elapsed)
+            self.latest_tool = None
+        if self.step.startswith("✗"):
+            return
+        from_task = False
+        if tool is None and row["tool_name"] == "Bash" and label in ("", "✗"):
+            label = self.task_step(token)
+            from_task = bool(label)
+            if not label and row.get("duration_ms", 0) > ACTION_DELAY * 1000:
+                label = format_step("command", row.get("tool_action", ""), token)
+        if failed:
+            self.step = "✗" + ((tool.label if tool else "") or label)[1:]
+            self.step_from_task = False
+        elif tool is None and label:
+            self.step = label
+            self.step_from_task = from_task
 
     def observe(self, row, token):
         self.last = row["_created_at"]
@@ -55,36 +172,27 @@ class WorkTurn:
         elif kind == "MessageDisplay":
             if not agent and "body" in row:
                 self.text = row["body"]
+        elif not agent and (kind in TASK or (kind in TOOL and row["tool_name"] in TASK_TOOLS)):
+            if kind != "PostToolUseFailure" and row.get("result") != "err":
+                self.observe_task(row, token)
+            elif row.get("tool_name") in {"TaskUpdate", "TodoWrite"}:
+                self.observe_tool(row, token)
         elif not agent and kind in TOOL and row["tool_name"] not in BACKGROUND_TOOLS:
-            self.text = ""
-            ident = row.get("tool_use_id") or row["tool_name"]
-            if kind == "PreToolUse":
-                self.step = describe_step(row, token)
-                self.running.append((ident, self.step))
-            else:
-                step = ""
-                for index, (key, label) in enumerate(self.running):
-                    if key == ident:
-                        step = label
-                        del self.running[index]
-                        break
-                if self.step.startswith("✗"):
-                    return
-                if kind == "PostToolUseFailure" or row.get("result") == "err":
-                    self.step = "✗" + (step or describe_step(row, token))[1:]
-                elif not step:
-                    self.step = describe_step(row, token)
+            self.observe_tool(row, token)
         elif kind == "PostToolBatch" and not agent:
             self.text = ""
 
     def render(self, now, agent_count=0):
+        if self.latest_tool:
+            self.promote_action(now - self.latest_tool.started)
         quiet = now - self.last >= 120
         if self.text and not quiet:
             return self.text
         state = "💤" if quiet else PULSE[self.pulse]
         minutes = int((now - self.started) // 60)
-        elapsed = tr("work.minutes", minutes=minutes) + "  " if minutes > 0 else ""
-        status = f"{state} {elapsed}{self.step or tr('work.thinking')}"
+        elapsed = tr("work.minutes", minutes=minutes) if minutes > 0 else ""
+        details = "  ".join(part for part in (elapsed, self.step) if part)
+        status = f"{state} {details}" if details else state
         suffix = f"  🤖 {agent_count}" if agent_count else ""
         limit = STATUS_LIMIT - len(suffix)
         if len(status) > limit:
@@ -103,7 +211,7 @@ def activity_batch(directory, session, generation, since, now, transcript, clean
                 continue
             row = json.loads(path.read_bytes())
             if (isinstance(row, dict) and row.get("hook_event_name") == "Stop"
-                    and row.get("session_id") == generation and row.get("_starling_id") == session
+                    and row.get("session_id") == generation and row.get("_kzc_id") == session
                     and not row.get("agent_id") and row.get("transcript_path") == transcript
                     and isinstance(row.get("_bridge_event_id"), str) and EVENT_ID_RE.fullmatch(row["_bridge_event_id"])
                     and type(row.get("_created_at")) in {int, float}
@@ -125,6 +233,7 @@ class WorkActivity:
         self.cursors = {}
         self.background_agents = {}
         self.tasks = {}
+        self.task_titles = {}
         self.scan_signatures = {}
         self.cleanup = json.loads(bridge.state.get_setting("work_card_messages") or "{}")
         self.last_cleanup = -math.inf
@@ -193,7 +302,7 @@ class WorkActivity:
                 turn.idle_poll = None
             return
         owners = bridge.live_owners or {}
-        for jobs in (self.background_agents, self.tasks):
+        for jobs in (self.background_agents, self.tasks, self.task_titles):
             for key in list(jobs):
                 if (owners.get(key[0], {}).get("claude") or {}).get("sessionId") != key[1]:
                     del jobs[key]
@@ -284,7 +393,8 @@ class WorkActivity:
                             busy_since = 0
                         if turn_floor <= busy_since <= started:
                             started = busy_since
-                    turn = self.turns[sid] = WorkTurn(generation, turn_id, started, stamp)
+                    titles = self.task_titles.setdefault((sid, generation), {})
+                    turn = self.turns[sid] = WorkTurn(generation, turn_id, started, stamp, task_titles=titles)
                 elif not turn.turn_id:
                     turn.turn_id = turn_id
                 turn.observe(row, bridge.config.telegram_bot_token)
@@ -340,6 +450,11 @@ class WorkActivity:
         agent_count = len(self.session_agents(sid, turn.generation, turn))
         agent_count += len(self.tasks.get((sid, turn.generation), ()))
         body = turn.render(now, agent_count)
+        emoji = getattr(bridge.config, "pulse_emoji_id", None)
+        if emoji and body != turn.text and body[:1] in PULSE:
+            # 08.12: the owner's animated Claude spinner replaces the static
+            # frame; a fixed placeholder keeps the pulse from forcing updates.
+            body = PULSE_PLACEHOLDER + body[1:]
         elapsed = monotonic() - turn.sent_at
         if elapsed < 1.5 or (body == turn.previous and elapsed < 18):
             return
@@ -352,6 +467,8 @@ class WorkActivity:
             length = len(body.encode("utf-16-le")) // 2
             data["entities"] = [MessageEntity(MessageEntity.BLOCKQUOTE, 0, length),
                                 MessageEntity(MessageEntity.ITALIC, 0, length)]
+            if emoji and body.startswith(PULSE_PLACEHOLDER):
+                data["entities"].append(MessageEntity(MessageEntity.CUSTOM_EMOJI, 0, 1, custom_emoji_id=emoji))
 
         async def send():
             method = getattr(bot, "send_message_draft", None)

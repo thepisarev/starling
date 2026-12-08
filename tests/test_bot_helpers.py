@@ -219,7 +219,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
     async def test_guard_atomically_rejects_duplicate_update(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        executable = Path(directory.name) / "starling"
+        executable = Path(directory.name) / "kzc"
         executable.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
         executable.chmod(0o700)
         config = Config(

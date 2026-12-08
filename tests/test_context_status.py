@@ -29,7 +29,7 @@ class ContextStatusTests(unittest.TestCase):
                     "cache_read_input_tokens": 10000,
                 },
             },
-            "_starling_snapshot": {
+            "_kzc_snapshot": {
                 "captured_at": time.time(),
                 "context_used_percentage": 55,
                 "effort": "max",
@@ -69,7 +69,7 @@ class ContextStatusTests(unittest.TestCase):
             "context_window": {
                 "context_window_size": 200000, "current_usage": {"input_tokens": 0},
             },
-            "_starling_snapshot": {"context_used_tokens": 100},
+            "_kzc_snapshot": {"context_used_tokens": 100},
         }
         self.assertEqual(context_percentage(snapshot), 0)
         self.assertEqual(context_tokens(snapshot), (0, 200000))

@@ -16,7 +16,7 @@ class TelegramSenderTests(unittest.TestCase):
     def fixture(self, root: Path) -> tuple[dict[str, str], Path, Path]:
         workspace = root / "workspace"
         workspace.mkdir()
-        metadata = root / ".local/state/starling/sessions"
+        metadata = root / ".local/state/kzc/sessions"
         metadata.mkdir(parents=True)
         (metadata / "s-test.json").write_text(
             json.dumps({"workdir": str(workspace)}), encoding="utf-8"
@@ -25,8 +25,8 @@ class TelegramSenderTests(unittest.TestCase):
         env = os.environ.copy()
         env.update(
             HOME=str(root),
-            STARLING_SESSION_ID="s-test",
-            STARLING_TELEGRAM_DATA_DIR=str(data),
+            KZC_SESSION_ID="s-test",
+            KZC_TELEGRAM_DATA_DIR=str(data),
         )
         return env, workspace, data
 

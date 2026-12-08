@@ -46,7 +46,7 @@ class ActivityFixture:
         key = hashlib.sha256(sid.encode()).hexdigest()[:16]
         suffix = ".stop.json" if event == "Stop" else ".json"
         path = directory / f"{int(self.now * 1e9):020d}-{key}-{uuid.uuid4().hex}{suffix}"
-        row = {"_created_at": self.now, "_starling_id": sid, "session_id": "generation", "turn_id": "t",
+        row = {"_created_at": self.now, "_kzc_id": sid, "session_id": "generation", "turn_id": "t",
                "hook_event_name": event, "_bridge_event_id": str(uuid.uuid4()),
                "transcript_path": self.info["claude"]["transcript"], **values}
         path.write_text(json.dumps(row))
@@ -58,6 +58,67 @@ class ActivityFixture:
 
 
 class WorkCardsTests(ActivityFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_task_label_survives_status_only_update_and_clears_on_completion(self):
+        self.emit("PostToolUse", tool_name="TaskCreate", task_id="1", task_subject="Run checks",
+                  task_active_form="Running /home/claude/checks")
+        self.emit("PreToolUse", tool_name="TaskUpdate", task_id="1", task_status="in_progress")
+        self.emit("PreToolUse", tool_name="Bash", tool_use_id="test", tool_action="python3 pytest")
+        await self.tick()
+        turn = self.bridge.work_cards.turns["one"]
+        self.assertEqual(turn.step, "❯ Running checks")
+
+        self.emit("TaskCompleted", task_id="2", target="An unrelated task")
+        self.emit("PreToolUse", tool_name="TaskUpdate", task_id="1", task_status="completed", agent_id="worker")
+        await self.tick()
+        self.assertEqual(turn.step, "❯ Running checks")
+
+        self.emit("TaskCompleted", task_id="1", target="Run checks")
+        self.emit("PostToolUse", tool_name="Bash", tool_use_id="test")
+        await self.tick()
+        self.assertEqual(turn.step, "")
+
+        self.emit("TaskCreated", task_id="3", target="Verify status")
+        self.emit("PostToolUse", tool_name="TaskUpdate", task_id="3", task_status="in_progress")
+        self.emit("PreToolUse", tool_name="Bash")
+        await self.tick()
+        self.assertEqual(turn.step, "❯ Verify status")
+        self.emit("PostToolUse", tool_name="TaskUpdate", task_id="3", task_status="completed")
+        await self.tick()
+        self.assertEqual(turn.step, "")
+
+    async def test_todo_snapshot_uses_last_active_item_and_clears_it(self):
+        self.emit("PreToolUse", tool_name="TodoWrite", tasks=[
+            {"task_subject": "First item", "task_active_form": "Working on the first item", "task_status": "in_progress"},
+            {"task_subject": "Second item", "task_status": "in_progress"},
+            {"task_subject": "Earlier item", "task_status": "completed"},
+        ])
+        self.emit("PreToolUse", tool_name="Bash")
+        await self.tick()
+        turn = self.bridge.work_cards.turns["one"]
+        self.assertEqual(turn.step, "❯ Second item")
+
+        self.emit("PostToolUse", tool_name="TodoWrite", tasks=[
+            {"task_subject": "Second item", "task_status": "completed"},
+        ])
+        await self.tick()
+        self.assertEqual(turn.step, "")
+
+    async def test_active_task_is_per_turn_but_subject_can_be_reused(self):
+        self.emit("PostToolUse", tool_name="TaskCreate", task_id="1", task_subject="Run checks")
+        self.emit("PostToolUse", tool_name="TaskUpdate", task_id="1", task_status="in_progress")
+        self.emit("PreToolUse", tool_name="Bash")
+        await self.tick()
+        self.assertEqual(self.bridge.work_cards.turns["one"].step, "❯ Run checks")
+
+        self.emit("UserPromptSubmit", turn_id="next")
+        self.emit("PreToolUse", tool_name="Bash", turn_id="next")
+        await self.tick()
+        self.assertEqual(self.bridge.work_cards.turns["one"].step, "")
+        self.emit("PostToolUse", tool_name="TaskUpdate", task_id="1", task_status="in_progress", turn_id="next")
+        self.emit("PreToolUse", tool_name="Bash", turn_id="next")
+        await self.tick()
+        self.assertEqual(self.bridge.work_cards.turns["one"].step, "❯ Run checks")
+
     async def test_legacy_card_cleanup_once(self):
         self.bridge.state.set_setting("work_card_messages", json.dumps({"token": [10, 123, "one", "g", "t"]}))
         self.bridge = self.make_bridge()
@@ -103,17 +164,17 @@ class WorkCardsTests(ActivityFixture, unittest.IsolatedAsyncioTestCase):
             self.emit("TaskCreated", task_id="1", target="verify tests", turn_id="next")
             await self.tick(5)
             send = self.bot.send_message_draft
-            self.assertEqual(send.await_args.kwargs["text"], "✷ думает  🤖 2")
+            self.assertEqual(send.await_args.kwargs["text"], "✷  🤖 2")
             self.assertIn("Explore", self.bridge._activity_label(self.info)[1])
 
             self.emit("SubagentStop", agent_id="bg")
             await self.tick(2)
-            self.assertEqual(send.await_args.kwargs["text"], "✶ думает  🤖 1")
+            self.assertEqual(send.await_args.kwargs["text"], "✶  🤖 1")
             self.assertNotIn("Explore", self.bridge._activity_label(self.info)[1])
 
             self.emit("TaskCompleted", task_id="1", target="verify tests", turn_id="next")
             await self.tick(2)
-            self.assertEqual(send.await_args.kwargs["text"], "✻ думает")
+            self.assertEqual(send.await_args.kwargs["text"], "✻")
 
     async def test_interrupt_requires_two_fresh_idle_polls(self):
         self.emit("PreToolUse", tool_name="Read")

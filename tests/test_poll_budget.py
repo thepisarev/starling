@@ -51,8 +51,8 @@ class PollBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bridge.starling.list_sessions.await_count, 2)
 
     async def test_registry_in_place_write_and_socket_replacement_force_poll(self):
-        for relative in ('.local/state/starling/sessions/s-one.json',
-                         '.claude/sessions/one.json', '.local/state/starling/tmux/s-one.sock'):
+        for relative in ('.local/state/kzc/sessions/s-one.json',
+                         '.claude/sessions/one.json', '.local/state/kzc/tmux/s-one.sock'):
             with self.subTest(path=relative):
                 path = self.home / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -139,7 +139,7 @@ class PollBudgetTests(unittest.IsolatedAsyncioTestCase):
             nonlocal inserted
             if not inserted:
                 event_path.write_text(json.dumps({'_bridge_event_id': event_id,
-                    '_starling_id': 's-two', 'hook_event_name': 'Stop', '_created_at': time.time()}))
+                    '_kzc_id': 's-two', 'hook_event_name': 'Stop', '_created_at': time.time()}))
                 self.bridge.starling.list_sessions.return_value = [self.info, new_owner]
                 inserted = True
 

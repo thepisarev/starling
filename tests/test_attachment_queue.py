@@ -271,8 +271,8 @@ class AttachmentQueueTests(unittest.IsolatedAsyncioTestCase):
                 path = self.config.claude_projects_dir / "work" / "123e4567-e89b-42d3-a456-426614174000.jsonl"
                 path.parent.mkdir(parents=True, exist_ok=True)
                 info = {"id": "s-one", "active": True, "claude": {"sessionId": path.stem}}
-                journal = Path(self.temp.name) / "starling/sessions/deliveries/s-one/prompts.jsonl"
-                self.bridge.starling_state_root = Path(self.temp.name) / "starling"
+                self.bridge.starling_state_root = Path(self.temp.name) / "kzc"
+                journal = self.bridge.starling_state_root / "sessions/deliveries/s-one/prompts.jsonl"
                 if missing == "journal":
                     info["claude"]["transcript"] = str(path)
                     original_send = self.starling.send

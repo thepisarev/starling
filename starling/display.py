@@ -98,7 +98,7 @@ def _display_frames(directory, session, generation, turn, stopped, since, *, pat
                 continue
             stamp = float(event["_created_at"])
             if (not math.isfinite(stamp) or stamp <= since or not stopped - ACTIVITY_MAX_AGE <= stamp <= stopped
-                    or event.get("_starling_id") != session or event.get("session_id") != generation
+                    or event.get("_kzc_id") != session or event.get("session_id") != generation
                     or event.get("hook_event_name") != "MessageDisplay" or event.get("agent_id")
                     or not isinstance(event.get("turn_id"), str) or not event["turn_id"]
                     or (turn and event["turn_id"] != turn)):

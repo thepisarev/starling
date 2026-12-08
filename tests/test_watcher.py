@@ -160,7 +160,7 @@ class WatcherTests(unittest.IsolatedAsyncioTestCase):
                     "session_id": "uuid-one",
                     "model": {"display_name": "Opus 5"},
                     "context_window": {"context_window_size": 200000},
-                    "_starling_snapshot": {
+                    "_kzc_snapshot": {
                         "captured_at": 1785740000,
                         "context_used_percentage": percentage,
                         "effort": "high",
@@ -281,12 +281,12 @@ class WatcherTests(unittest.IsolatedAsyncioTestCase):
             bridge = Bridge(self.config(root))
             bridge.state.set_owner_chat(100)
             bridge.activate_hooks()
-            hook = bridge_script("libexec/starling-hook")
+            hook = bridge_script("libexec/kzc-hook")
             env = os.environ.copy()
-            env["STARLING_TELEGRAM_DATA_DIR"] = str(bridge.config.data_dir)
+            env["KZC_TELEGRAM_DATA_DIR"] = str(bridge.config.data_dir)
             # Test mode only supplies the synthetic starling session id. It does
             # not bypass the heartbeat, event publication, or decision wait.
-            env["STARLING_HOOK_TESTING"] = "1"
+            env["KZC_HOOK_TESTING"] = "1"
             proc = subprocess.Popen(
                 [str(hook)],
                 stdin=subprocess.PIPE,
@@ -370,10 +370,10 @@ class WatcherTests(unittest.IsolatedAsyncioTestCase):
             bridge = Bridge(self.config(root))
             bridge.state.set_owner_chat(100)
             bridge.activate_hooks()
-            hook = bridge_script("libexec/starling-hook")
+            hook = bridge_script("libexec/kzc-hook")
             env = os.environ.copy()
-            env["STARLING_TELEGRAM_DATA_DIR"] = str(bridge.config.data_dir)
-            env["STARLING_HOOK_TESTING"] = "1"
+            env["KZC_TELEGRAM_DATA_DIR"] = str(bridge.config.data_dir)
+            env["KZC_HOOK_TESTING"] = "1"
             proc = subprocess.Popen(
                 [str(hook)],
                 stdin=subprocess.PIPE,
@@ -448,11 +448,11 @@ class WatcherTests(unittest.IsolatedAsyncioTestCase):
             bridge = Bridge(self.config(root))
             bridge.state.set_owner_chat(100)
             bridge.activate_hooks()
-            hook = bridge_script("libexec/starling-hook")
+            hook = bridge_script("libexec/kzc-hook")
             env = os.environ.copy()
-            env["STARLING_TELEGRAM_DATA_DIR"] = str(bridge.config.data_dir)
-            env["STARLING_HOOK_TESTING"] = "1"
-            env["STARLING_PERMISSION_TIMEOUT"] = "1"
+            env["KZC_TELEGRAM_DATA_DIR"] = str(bridge.config.data_dir)
+            env["KZC_HOOK_TESTING"] = "1"
+            env["KZC_PERMISSION_TIMEOUT"] = "1"
             proc = subprocess.Popen(
                 [str(hook)],
                 stdin=subprocess.PIPE,
@@ -1286,7 +1286,7 @@ class WatcherTests(unittest.IsolatedAsyncioTestCase):
                 json.dumps(
                     {
                         "_bridge_event_id": event_id,
-                        "_starling_id": "s-one",
+                        "_kzc_id": "s-one",
                         "hook_event_name": "PermissionRequest",
                     }
                 ),
@@ -1311,7 +1311,7 @@ class WatcherTests(unittest.IsolatedAsyncioTestCase):
             bot = FakeBot()
             app = SimpleNamespace(bot=bot)
             common = {
-                "_starling_id": "s-one",
+                "_kzc_id": "s-one",
                 "_created_at": time.time(),
                 "tool_name": "Bash",
                 "tool_input": {"command": "ssh host true"},
@@ -1443,7 +1443,7 @@ class WatcherTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "hook_event_name": "PreToolUse",
                     "tool_name": "AskUserQuestion",
-                    "_starling_id": "s-one",
+                    "_kzc_id": "s-one",
                     "_created_at": time.time(),
                     "tool_input": {"questions": [{"question": "Already answered?"}]},
                 },
@@ -1465,7 +1465,7 @@ class WatcherTests(unittest.IsolatedAsyncioTestCase):
                     {
                         "session_id": "uuid-one",
                         "model": {"display_name": "Fable 5"},
-                        "_starling_snapshot": {"captured_at": stamp},
+                        "_kzc_snapshot": {"captured_at": stamp},
                     }
                 ),
                 encoding="utf-8",
@@ -1496,7 +1496,7 @@ class WatcherTests(unittest.IsolatedAsyncioTestCase):
                     {
                         "session_id": "uuid-one",
                         "model": {"display_name": "Fable 5"},
-                        "_starling_snapshot": {"captured_at": stamp},
+                        "_kzc_snapshot": {"captured_at": stamp},
                     }
                 ),
                 encoding="utf-8",
@@ -1530,7 +1530,7 @@ class WatcherTests(unittest.IsolatedAsyncioTestCase):
                     {
                         "session_id": "uuid-one",
                         "model": {"display_name": "Opus 5.1"},
-                        "_starling_snapshot": {"captured_at": stamp + 1},
+                        "_kzc_snapshot": {"captured_at": stamp + 1},
                     }
                 ),
                 encoding="utf-8",
@@ -1607,7 +1607,7 @@ class WatcherTests(unittest.IsolatedAsyncioTestCase):
                 "123e4567-e89b-42d3-a456-426614174010",
                 {
                     "hook_event_name": "Stop",
-                    "_starling_id": "s-one",
+                    "_kzc_id": "s-one",
                     "session_id": "uuid-one",
                     "transcript_path": str(transcript),
                     "last_assistant_message": "Final",
@@ -1651,7 +1651,7 @@ class WatcherTests(unittest.IsolatedAsyncioTestCase):
                     "hook_event_name": "Notification",
                     "notification_type": "idle_prompt",
                     "message": "Claude is waiting for your input",
-                    "_starling_id": "s-one",
+                    "_kzc_id": "s-one",
                 },
                 titles={"s-one": "Scratch"},
             )
@@ -1668,7 +1668,7 @@ class WatcherTests(unittest.IsolatedAsyncioTestCase):
             bot = FakeBot()
             self.write_status(root, 86)
             common = {
-                "_starling_id": "s-one",
+                "_kzc_id": "s-one",
                 "session_id": "uuid-one",
                 "trigger": "manual",
             }
@@ -2122,7 +2122,7 @@ class WatcherTests(unittest.IsolatedAsyncioTestCase):
             event_id = "123e4567-e89b-42d3-a456-426614174000"
             event = {
                 "hook_event_name": "Stop",
-                "_starling_id": "s-one",
+                "_kzc_id": "s-one",
                 "session_id": "uuid-one",
                 "transcript_path": str(transcript),
                 "last_assistant_message": "Hook answer",
@@ -2172,7 +2172,7 @@ class WatcherTests(unittest.IsolatedAsyncioTestCase):
                 "123e4567-e89b-42d3-a456-426614174001",
                 {
                     "hook_event_name": "Stop",
-                    "_starling_id": "s-one",
+                    "_kzc_id": "s-one",
                     "session_id": "uuid-one",
                     "transcript_path": str(transcript),
                     "last_assistant_message": "",
@@ -2207,7 +2207,7 @@ class WatcherTests(unittest.IsolatedAsyncioTestCase):
                 "123e4567-e89b-42d3-a456-426614174002",
                 {
                     "hook_event_name": "Stop",
-                    "_starling_id": "s-one",
+                    "_kzc_id": "s-one",
                     "session_id": "uuid-one",
                     "transcript_path": str(transcript),
                     "last_assistant_message": "",

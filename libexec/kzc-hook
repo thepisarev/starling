@@ -38,8 +38,8 @@ ALLOWED_EVENTS = {
     "PreCompact",
     "PostCompact",
 }
-STARLING_RE = re.compile(r"/starling-(s-[A-Za-z0-9._-]+)\.service(?:/|$)")
-STARLING_PANE_RE = re.compile(r"^0::(/.*/starling\.slice)/tmux-spawn-[^/\s]+\.scope(?:/|$)", re.M)
+STARLING_RE = re.compile(r"/kzc-(s-[A-Za-z0-9._-]+)\.service(?:/|$)")
+STARLING_PANE_RE = re.compile(r"^0::(/.*/kzc\.slice)/tmux-spawn-[^/\s]+\.scope(?:/|$)", re.M)
 STARLING_ID_RE = re.compile(r"s-[A-Za-z0-9._-]+")
 CGROUP_FILE = Path("/proc/self/cgroup")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
@@ -75,7 +75,11 @@ HOOK_REASONS = {
 
 
 def bridge_directory() -> Path:
-    return Path(os.environ.get("STARLING_TELEGRAM_DATA_DIR", str(Path.home() / ".local/share/starling-telegram")))
+    # Already running sessions may still carry the private bridge default.
+    legacy_bridge = ".local/share/kzc-telegram"
+    default = Path.home() / ".local/share/starling-telegram"
+    configured = Path(os.environ.get("KZC_TELEGRAM_DATA_DIR") or default)
+    return default if configured == Path.home() / legacy_bridge else configured
 
 
 def hook_reason(key: str) -> str:
@@ -111,12 +115,16 @@ def private_prompt_file(directory: int, name: str, flags: int) -> int:
         raise
 
 
+def session_state_root() -> Path:
+    return Path(os.environ.get("KZC_STATE_DIR") or Path.home() / ".local/state/kzc")
+
+
 @contextlib.contextmanager
-def prompt_journal(starling_id: str):
+def prompt_journal(kzc_id: str):
     """Pin every directory; a stable lock inode also protects atomic compaction."""
-    if not STARLING_ID_RE.fullmatch(starling_id):
+    if not STARLING_ID_RE.fullmatch(kzc_id):
         raise ValueError('invalid starling id')
-    root = Path(os.environ.get('STARLING_STATE_DIR') or Path.home() / '.local/state/starling')
+    root = session_state_root()
     if not root.is_absolute() or '..' in root.parts:
         raise ValueError('state directory must be absolute')
     opened = []
@@ -131,7 +139,7 @@ def prompt_journal(starling_id: str):
         opened.append(parent)
         if os.fstat(parent).st_uid != os.geteuid():
             raise ValueError('unsafe prompt journal directory')
-        for name in ('sessions', 'deliveries', starling_id):
+        for name in ('sessions', 'deliveries', kzc_id):
             try:
                 os.mkdir(name, 0o700, dir_fd=parent)
             except FileExistsError:
@@ -194,7 +202,7 @@ def save_prompt_journal(directory: int, rows: list[dict]) -> None:
             pass
 
 
-def acknowledge_delivery(payload: dict, starling_id: str) -> None:
+def acknowledge_delivery(payload: dict, kzc_id: str) -> None:
     prompt, claude_id = payload.get('prompt'), payload.get('session_id')
     if (not isinstance(prompt, str) or not isinstance(claude_id, str)
             or not 0 < len(claude_id) <= 256):
@@ -211,7 +219,7 @@ def acknowledge_delivery(payload: dict, starling_id: str) -> None:
         # hashes what it sent, so undo exactly that escape.
         content = re.sub(r'<\\(/?pasted_content\b)', r'<\1', content)
         content = re.sub(r'</\\(pasted_content\b)', r'</\1', content)
-    with prompt_journal(starling_id) as (directory, rows):
+    with prompt_journal(kzc_id) as (directory, rows):
         rows.append({'seq': rows[-1]['seq'] + 1 if rows else 1,
                      'time': HOOK_INVOKED_WALL, 'monotonic_ns': HOOK_INVOKED_MONOTONIC_NS,
                      'claude_session_id': claude_id, 'prompt_sha256': prompt_digest(prompt),
@@ -219,8 +227,8 @@ def acknowledge_delivery(payload: dict, starling_id: str) -> None:
         save_prompt_journal(directory, rows)
 
 
-def prompt_journal_base(starling_id: str) -> int:
-    with prompt_journal(starling_id) as (_, rows):
+def prompt_journal_base(kzc_id: str) -> int:
+    with prompt_journal(kzc_id) as (_, rows):
         return rows[-1]['seq'] if rows else 0
 
 
@@ -239,12 +247,12 @@ def prompt_in_window(row: dict, window: dict | None) -> bool:
         return False
 
 
-def claim_prompt(starling_id: str, delivery_id: str, base: int, claude_id: str, digest: str,
+def claim_prompt(kzc_id: str, delivery_id: str, base: int, claude_id: str, digest: str,
                  window: dict | None = None) -> dict:
     if (not re.fullmatch(r'[0-9a-f]{64}', delivery_id)
             or not re.fullmatch(r'[0-9a-f]{64}', digest) or base < 0):
         raise ValueError('invalid acknowledgment request')
-    with prompt_journal(starling_id) as (directory, rows):
+    with prompt_journal(kzc_id) as (directory, rows):
         for row in rows:
             if (row['seq'] > base and prompt_in_window(row, window)
                     and digest in (row['prompt_sha256'], row.get('content_sha256'))
@@ -265,7 +273,7 @@ def prompt_cli(args: list[str]) -> int:
         if args == ['--prompt-digest']:
             # Read bytes: TextIO's universal-newline conversion would alter CRLF.
             prompt = sys.stdin.buffer.read().decode('utf-8')
-            result = {'protocol': 'starling-prompts-v2',
+            result = {'protocol': 'kzc-prompts-v2',
                       'prompt_sha256': prompt_digest(prompt),
                       'transport_sha256': prompt_digest(prompt.replace('\r', '\n'))}
         elif len(args) == 2 and args[0] == '--prompt-journal-base':
@@ -278,7 +286,7 @@ def prompt_cli(args: list[str]) -> int:
         print(json.dumps(result))
         return 0
     except Exception as error:
-        print('starling-hook: prompt journal unavailable (' + type(error).__name__ + ')', file=sys.stderr)
+        print('kzc-hook: prompt journal unavailable (' + type(error).__name__ + ')', file=sys.stderr)
         return 65
 
 
@@ -303,8 +311,8 @@ def prune_activity(directory: Path, session_key: str, now_ns: int) -> None:
             (directory / name).unlink(missing_ok=True)
 
 
-def record_stop(payload: dict, starling_id: str) -> None:
-    row = {"hook_event_name": "Stop", "_starling_id": starling_id}
+def record_stop(payload: dict, kzc_id: str) -> None:
+    row = {"hook_event_name": "Stop", "_kzc_id": kzc_id}
     for key in ("session_id", "turn_id", "agent_id"):
         value = payload.get(key)
         if isinstance(value, str) and len(value) <= 256:
@@ -328,7 +336,7 @@ def record_stop(payload: dict, starling_id: str) -> None:
         return
     directory = bridge_directory() / "activity"
     directory.mkdir(mode=0o700, exist_ok=True, parents=True)
-    key = hashlib.sha256(starling_id.encode()).hexdigest()[:16]
+    key = hashlib.sha256(kzc_id.encode()).hexdigest()[:16]
     now_ns = time.time_ns()
     stem = f"{int(HOOK_INVOKED_WALL * 10**9):020d}-{key}-{uuid.uuid4().hex}"
     temp = directory / f".{stem}.tmp"
@@ -371,7 +379,7 @@ def run() -> int:
             raise ValueError("hook response must be an object")
     except Exception as error:
         # Never print exception details: those can contain tool input/secrets.
-        print("starling-hook: " + type(error).__name__ + "; hook fallback", file=sys.stderr)
+        print("kzc-hook: " + type(error).__name__ + "; hook fallback", file=sys.stderr)
         command = raw
         if isinstance(payload, dict):
             tool_input = payload.get("tool_input")
@@ -388,12 +396,12 @@ def dispatch(payload: dict[str, object]) -> int:
     event_name = str(payload.get("hook_event_name") or "")
     if event_name == "UserPromptSubmit":
         try:
-            starling_id = current_starling_id()
-            if starling_id and not in_print_mode():
-                acknowledge_delivery(payload, starling_id)
+            kzc_id = current_starling_id()
+            if kzc_id and not in_print_mode():
+                acknowledge_delivery(payload, kzc_id)
         except Exception as error:
             # Journal failures must not suppress site callbacks.
-            print("starling-hook: prompt journal unavailable (" + type(error).__name__ + ")", file=sys.stderr)
+            print("kzc-hook: prompt journal unavailable (" + type(error).__name__ + ")", file=sys.stderr)
     if host_pre_dispatch(payload, event_name) or event_name not in ALLOWED_EVENTS:
         return 0
     try:
@@ -420,13 +428,13 @@ def in_print_mode(proc: Path = Path("/proc")) -> bool:
 
 
 def dispatch_bridge(payload: dict[str, object], event_name: str) -> int:
-    starling_id = current_starling_id()
-    if starling_id is None and os.environ.get("STARLING_HOOK_TESTING") == "1":
-        starling_id = "s-test"
-    if starling_id is None:
+    kzc_id = current_starling_id()
+    if kzc_id is None and os.environ.get("KZC_HOOK_TESTING") == "1":
+        kzc_id = "s-test"
+    if kzc_id is None:
         return 0
     if event_name in CONTROL_SEND_EVENTS:
-        wait_for_control_send(starling_id)
+        wait_for_control_send(kzc_id)
     data_dir = bridge_directory()
     enabled = data_dir / "enabled"
     try:
@@ -474,7 +482,7 @@ def dispatch_bridge(payload: dict[str, object], event_name: str) -> int:
 
     event_id = str(uuid.uuid4())
     payload["_bridge_event_id"] = event_id
-    payload["_starling_id"] = starling_id
+    payload["_kzc_id"] = kzc_id
     payload["_created_at"] = time.time()
     if event_name == "Stop":
         # This is turn provenance, not transcript time. Snapshot before event
@@ -530,7 +538,7 @@ def dispatch_bridge(payload: dict[str, object], event_name: str) -> int:
     temporary.chmod(0o600)
     if event_name == "Stop":
         try:
-            record_stop(payload, starling_id)
+            record_stop(payload, kzc_id)
         except Exception:
             pass  # A missing observer marker must never suppress ordinary Stop handling.
     os.replace(temporary, destination)
@@ -547,7 +555,7 @@ def dispatch_bridge(payload: dict[str, object], event_name: str) -> int:
     )
 
 
-def wait_for_control_send(starling_id: str) -> None:
+def wait_for_control_send(kzc_id: str) -> None:
     """Defer prompt-producing hooks while this session sends a control command.
 
     This barrier is independent of Telegram availability. It only helps when
@@ -557,9 +565,7 @@ def wait_for_control_send(starling_id: str) -> None:
     A crashed sender, clock rollback or continuously replaced lease must never
     leave Claude waiting indefinitely; each hook has its own monotonic budget.
     """
-    marker = (
-        Path.home() / ".local/state/starling/sessions" / f".control-send-{starling_id}.json"
-    )
+    marker = session_state_root() / "sessions" / f".control-send-{kzc_id}.json"
     deadline = time.monotonic() + CONTROL_SEND_MAX_WAIT
     previous_operation = None
     lease_deadline = deadline
@@ -573,7 +579,7 @@ def wait_for_control_send(starling_id: str) -> None:
         operation = lease.get("operation")
         expires_at = lease.get("expires_at")
         if (
-            lease.get("session_id") != starling_id
+            lease.get("session_id") != kzc_id
             or not isinstance(operation, str)
             or not operation.strip()
             or type(expires_at) not in (int, float)
@@ -611,9 +617,9 @@ def current_starling_id() -> str | None:
     # tmux 3.4 moves panes from the session unit into a sibling scope. Only there
     # trust the session's variable, and only while that session's unit is live.
     pane = STARLING_PANE_RE.search(cgroup)
-    session = os.environ.get("STARLING_SESSION_ID", "")
+    session = os.environ.get("KZC_SESSION_ID", "")
     if pane and STARLING_ID_RE.fullmatch(session) and (
-        CGROUP_ROOT / pane.group(1).lstrip("/") / f"starling-{session}.service"
+        CGROUP_ROOT / pane.group(1).lstrip("/") / f"kzc-{session}.service"
     ).is_dir():
         return session
     return None
@@ -622,7 +628,7 @@ def current_starling_id() -> str | None:
 def permission_timeout() -> int:
     # Keep identical to events.permission_timeout; hook is installed standalone.
     try:
-        return max(1, min(int(os.environ.get("STARLING_PERMISSION_TIMEOUT", "300")), 300))
+        return max(1, min(int(os.environ.get("KZC_PERMISSION_TIMEOUT", "300")), 300))
     except ValueError:
         return 300
 
@@ -930,7 +936,7 @@ def host_fallback(command: str) -> None:
 
 # Like this hook, the companion is installed by the account owner. Resolve it
 # against the hook itself, independent of Claude's current project and sys.path.
-policy_path = Path(__file__).resolve().with_name("starling-host-policy.py")
+policy_path = Path(__file__).resolve().with_name("kzc-host-policy.py")
 if sys.argv[1:] != ["--activity"] and policy_path.is_file():
     exec(compile(policy_path.read_bytes(), str(policy_path), "exec"), globals())
 

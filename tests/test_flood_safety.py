@@ -319,7 +319,7 @@ class FloodSafetyTests(unittest.IsolatedAsyncioTestCase):
                     events.append(event_id)
                     (self.config.events_dir / f'{event_id}.json').write_text(json.dumps({
                         '_bridge_event_id': event_id, '_created_at': time.time(),
-                        '_starling_id': 's-live', 'hook_event_name': kind, 'tool_name': tool,
+                        '_kzc_id': 's-live', 'hook_event_name': kind, 'tool_name': tool,
                         'tool_input': inputs,
                     }))
                 await asyncio.wait_for(cards_delivered.wait(), timeout=3)
@@ -508,7 +508,7 @@ class FloodSafetyTests(unittest.IsolatedAsyncioTestCase):
                 self.bridge = self.make_bridge()
                 self.bridge._set_live_owners([self.info])
                 await self.bridge._handle_event(self.app, 'old-stop', {
-                    '_starling_id': 's-live', 'hook_event_name': 'Stop', 'session_id': 'claude-live',
+                    '_kzc_id': 's-live', 'hook_event_name': 'Stop', 'session_id': 'claude-live',
                     'transcript_path': str(self.path), 'last_assistant_message': fallback,
                 }, titles={'s-live': 'live'})
                 self.assertEqual(self.bot.messages, [])

@@ -17,7 +17,7 @@ from pathlib import Path
 from contextlib import contextmanager
 
 
-SESSION_RE = re.compile(r"starling-(s-[A-Za-z0-9._-]+)\.service")
+SESSION_RE = re.compile(r"kzc-(s-[A-Za-z0-9._-]+)\.service")
 
 
 @contextmanager
@@ -45,7 +45,7 @@ def outbox_sequence(outbox_dir: Path, session_id: str):
 
 
 def session_id() -> str:
-    configured = os.environ.get("STARLING_SESSION_ID", "").strip()
+    configured = os.environ.get("KZC_SESSION_ID", "").strip()
     if re.fullmatch(r"s-[A-Za-z0-9._-]+", configured):
         return configured
     try:
@@ -65,7 +65,8 @@ def main() -> int:
 
     sid = session_id()
     home = Path.home()
-    state_meta = home / ".local/state/starling/sessions" / f"{sid}.json"
+    state = Path(os.environ.get("KZC_STATE_DIR") or home / ".local/state/kzc")
+    state_meta = state / "sessions" / f"{sid}.json"
     try:
         meta = json.loads(state_meta.read_text(encoding="utf-8"))
         workdir = Path(str(meta["workdir"])).resolve()
@@ -74,9 +75,12 @@ def main() -> int:
 
     source = Path(args.path).expanduser()
     source = (Path.cwd() / source).resolve() if not source.is_absolute() else source.resolve()
-    data_dir = Path(
-        os.environ.get("STARLING_TELEGRAM_DATA_DIR", home / ".local/share/starling-telegram")
-    ).expanduser().resolve()
+    legacy_bridge = ".local/share/kzc-telegram"
+    default = home / ".local/share/starling-telegram"
+    data_dir = Path(os.environ.get("KZC_TELEGRAM_DATA_DIR") or default).expanduser()
+    if data_dir == home / legacy_bridge:
+        data_dir = default
+    data_dir = data_dir.resolve()
     inbox = (data_dir / "inbox/attachments" / sid).resolve()
     if not source.is_file() or not (
         source.is_relative_to(workdir) or source.is_relative_to(inbox)

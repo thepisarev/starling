@@ -95,7 +95,7 @@ def main() -> int:
     event_id = sys.argv[1]
     data_dir = Path(
         os.environ.get(
-            "STARLING_TELEGRAM_DATA_DIR", str(Path.home() / ".local/share/starling-telegram")
+            "KZC_TELEGRAM_DATA_DIR", str(Path.home() / ".local/share/starling-telegram")
         )
     ).expanduser().resolve()
     question = data_dir / "questions" / f"{event_id}.json"

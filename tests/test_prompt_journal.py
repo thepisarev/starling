@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from test_hook_session_id import load_hook
 
-HOOK = bridge_script("libexec/starling-hook")
+HOOK = bridge_script("libexec/kzc-hook")
 
 
 class PromptJournalTests(unittest.TestCase):
@@ -27,7 +27,7 @@ class PromptJournalTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve() / 'state'
-        self.env = patch.dict(os.environ, {'STARLING_STATE_DIR': str(self.root)})
+        self.env = patch.dict(os.environ, {'KZC_STATE_DIR': str(self.root)})
         self.env.start()
         self.addCleanup(self.env.stop)
         self.window = dict(paste_wall=paste_wall, paste_mono=paste_mono,
@@ -51,7 +51,7 @@ class PromptJournalTests(unittest.TestCase):
         result = subprocess.run([sys.executable, str(HOOK), '--prompt-digest'], input=value, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         expected = hashlib.sha256(value.replace('\ufe0f', '').replace('\u2063', '').encode()).hexdigest()
-        self.assertEqual(json.loads(result.stdout), {'protocol': 'starling-prompts-v2', 'prompt_sha256': expected, 'transport_sha256': expected})
+        self.assertEqual(json.loads(result.stdout), {'protocol': 'kzc-prompts-v2', 'prompt_sha256': expected, 'transport_sha256': expected})
 
     def test_submit_precedes_host_callback_and_stores_no_text(self):
         self.submit('secret text ❤️')
@@ -156,7 +156,7 @@ class PromptJournalTests(unittest.TestCase):
         link = self.root.parent / 'alias'
         link.symlink_to(target, target_is_directory=True)
         err = io.StringIO()
-        with patch.dict(os.environ, {'STARLING_STATE_DIR': str(link / 'state')}), contextlib.redirect_stderr(err):
+        with patch.dict(os.environ, {'KZC_STATE_DIR': str(link / 'state')}), contextlib.redirect_stderr(err):
             self.submit('private')
         self.assertIn('prompt journal unavailable', err.getvalue())
         self.assertFalse((target / 'state').exists())

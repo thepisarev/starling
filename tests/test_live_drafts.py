@@ -48,7 +48,7 @@ class LiveDraftTests(ActivityFixture, unittest.IsolatedAsyncioTestCase):
         directory.mkdir(exist_ok=True)
         key = hashlib.sha256(b"one").hexdigest()[:16]
         path = directory / f"{int(self.now * 1e9):020}-{key}-{uuid.uuid4().hex}.display.json"
-        path.write_text(json.dumps({"_starling_id": "one", "session_id": "generation",
+        path.write_text(json.dumps({"_kzc_id": "one", "session_id": "generation",
             "_created_at": self.now, "hook_event_name": "MessageDisplay",
             "turn_id": turn, "message_id": message, "index": index, "delta": text, "final": final}))
 
@@ -136,6 +136,20 @@ class LiveDraftTests(ActivityFixture, unittest.IsolatedAsyncioTestCase):
         await self.tick()
         self.assert_draft("working")
 
+    async def test_animated_pulse_emoji_replaces_the_frame_and_does_not_force_updates(self):
+        object.__setattr__(self.config, "pulse_emoji_id", "5242640383774601803")  # frozen dataclass
+        self.emit("PreToolUse", tool_name="Read", target="RAW TARGET")
+        await self.tick(5)
+        status = self.send.await_args.kwargs
+        self.assert_draft("✻ ◇ Read")
+        emoji = [e for e in status["entities"] if e.type == "custom_emoji"]
+        self.assertEqual([(e.offset, e.length, e.custom_emoji_id) for e in emoji], [(0, 1, "5242640383774601803")])
+        sent = self.send.await_count
+        # A new event that only advances the pulse frame leaves the text unchanged.
+        self.emit("PostToolUse", tool_name="Read", target="RAW TARGET")
+        await self.tick(2)
+        self.assertEqual(self.send.await_count, sent)
+
     async def test_one_draft_across_tool_and_text_blocks_without_card_or_summary(self):
         self.emit("PreToolUse", tool_name="Read", target="RAW TARGET")
         await self.tick(4.99)
@@ -195,13 +209,13 @@ class LiveDraftTests(ActivityFixture, unittest.IsolatedAsyncioTestCase):
         await self.tick()
         self.info["claude"]["status"] = "busy"
         await self.tick(5)
-        self.assert_draft("✢ думает")
+        self.assert_draft("✢")
 
     async def test_approved_status_lines(self):
         prompt = self.emit("UserPromptSubmit")
         start = prompt["_created_at"]
         await self.tick(5)
-        self.assert_draft("✢ думает")
+        self.assert_draft("✢")
 
         self.emit("PreToolUse", tool_name="Grep", kind="grep", desc="trainer_reviews", tool_use_id="search")
         await self.tick(2)
@@ -243,20 +257,20 @@ class LiveDraftTests(ActivityFixture, unittest.IsolatedAsyncioTestCase):
         row = self.emit("UserPromptSubmit")
         start = row["_created_at"]
         await self.tick(5)
-        self.assert_draft("✢ думает")
+        self.assert_draft("✢")
         await self.tick(19)
         self.assertEqual(self.send.await_count, 2)
-        self.assert_draft("✢ думает")
+        self.assert_draft("✢")
         self.now = start + 59
         await self.tick()
-        self.assert_draft("✢ думает")
+        self.assert_draft("✢")
         await self.tick(2)
-        self.assert_draft("✢ 1 мин  думает")
+        self.assert_draft("✢ 1 мин")
         self.now = start + 118
         await self.tick()
-        self.assert_draft("✢ 1 мин  думает")
+        self.assert_draft("✢ 1 мин")
         await self.tick(2)
-        self.assert_draft("💤 2 мин  думает")
+        self.assert_draft("💤 2 мин")
 
         self.frame("answer ")
         self.frame("preview", index=1)
@@ -265,7 +279,7 @@ class LiveDraftTests(ActivityFixture, unittest.IsolatedAsyncioTestCase):
         self.frame("preview", index=1)
         self.frame("", index=2, final=True)
         await self.tick(2)
-        self.assert_draft("✻ 2 мин  думает")
+        self.assert_draft("✻ 2 мин")
 
     async def test_result_error_survives_background_activity_until_next_step(self):
         self.emit("PreToolUse", tool_name="Bash", kind="plain", desc="Run checks", tool_use_id="cmd")
@@ -282,11 +296,74 @@ class LiveDraftTests(ActivityFixture, unittest.IsolatedAsyncioTestCase):
         await self.tick(2)
         self.assert_draft("✽ ≡ state.py  🤖 1")
 
+    async def test_bash_description_takes_priority_over_active_task_and_action(self):
+        self.emit("PostToolUse", tool_name="TaskUpdate", task_id="1", task_status="in_progress",
+                  task_subject="Run checks", task_active_form="Running checks")
+        self.emit("PreToolUse", tool_name="Bash", kind="command", desc="Inspect working tree",
+                  tool_action="git status", tool_use_id="status")
+        await self.tick(6)
+        self.assert_draft("✷ ❯ Inspect working tree")
+
+        self.emit("PostToolUse", tool_name="Bash", tool_use_id="status")
+        self.emit("PreToolUse", tool_name="Bash", tool_action="npm run", tool_use_id="tests")
+        await self.tick(2)
+        self.assert_draft("✻ ❯ Running checks")
+        await self.tick(20)
+        self.assert_draft("✻ ❯ Running checks")
+
+        self.emit("PostToolUse", tool_name="TaskUpdate", task_id="1", task_status="completed")
+        await self.tick(2)
+        self.assert_draft("✽ ❯ npm run")
+
+    async def test_post_tool_uses_duration_when_start_is_missing(self):
+        self.emit("PostToolUse", tool_name="Bash", tool_action="git status", duration_ms=5000)
+        await self.tick(5)
+        self.assert_draft("✢")
+        self.emit("PostToolUseFailure", tool_name="Bash", tool_action="git status", duration_ms=5001)
+        await self.tick(2)
+        self.assert_draft("✷ ✗ git status")
+
+    async def test_description_in_post_tool_replaces_task_fallback(self):
+        self.emit("PostToolUse", tool_name="TaskUpdate", task_id="1", task_status="in_progress",
+                  task_subject="Run checks")
+        self.emit("PreToolUse", tool_name="Bash", tool_use_id="check")
+        await self.tick(6)
+        self.assert_draft("✷ ❯ Run checks")
+        self.emit("PostToolUse", tool_name="Bash", tool_use_id="check", kind="command", desc="Inspect metrics")
+        await self.tick(2)
+        self.assert_draft("✶ ❯ Inspect metrics")
+
+    async def test_action_appears_only_after_five_seconds_of_that_step(self):
+        self.emit("PreToolUse", tool_name="Read", kind="read", desc="state.py")
+        await self.tick(6)
+        self.assert_draft("✢ ≡ state.py")
+
+        self.emit("PreToolUse", tool_name="Bash", tool_action="git status", tool_use_id="short")
+        self.emit("PostToolUse", tool_name="Bash", tool_action="git status", tool_use_id="short", duration_ms=200)
+        await self.tick(6)
+        self.assert_draft("✶ ≡ state.py")
+
+        row = self.emit("PreToolUse", tool_name="Bash", tool_action="npm run", tool_use_id="long",
+                        target="RAW COMMAND /private/path")
+        await self.tick(5)
+        self.assertEqual(self.now, row["_created_at"] + 5)
+        self.assert_draft("✻ ≡ state.py")
+        await self.tick(1.51)
+        self.assert_draft("✻ ❯ npm run")
+
+    async def test_invalid_action_has_no_label_and_failed_unlabelled_step_shows_cross(self):
+        self.emit("PreToolUse", tool_name="Bash", tool_action="git /private/path", tool_use_id="cmd")
+        await self.tick(61)
+        self.assert_draft("✢ 1 мин")
+        self.emit("PostToolUseFailure", tool_name="Bash", tool_use_id="cmd")
+        await self.tick(2)
+        self.assert_draft("✷ 1 мин  ✗")
+
     async def test_english_status_truncates_only_the_single_line(self):
         with patch.dict("os.environ", {"BOT_LANG": "en"}):
             self.emit("PreToolUse", tool_name="Bash", kind="command", desc="-")
             await self.tick(61)
-            self.assert_draft("✢ 1 min  ❯ command")
+            self.assert_draft("✢ 1 min")
 
             self.emit("PreToolUse", tool_name="Grep", kind="grep", desc="a" * 100)
             self.emit("SubagentStart", agent_id="agent")

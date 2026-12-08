@@ -174,7 +174,7 @@ class StarlingClient:
                 raise error(tr('session_input_recovering'))
         duration = self.timeout if timeout is None else timeout
         deadline = time.monotonic() + duration
-        environment = dict(os.environ, STARLING_DEADLINE_MONOTONIC=str(deadline))
+        environment = dict(os.environ, KZC_DEADLINE_MONOTONIC=str(deadline))
         try:
             proc = await self._spawn_process(
                 str(self.executable),
@@ -201,7 +201,7 @@ class StarlingClient:
             # These exact diagnostics precede load-buffer/paste-buffer in starling.
             # Exit codes alone are insufficient: other failures use them too.
             # Unknown or post-paste diagnostics remain ambiguous for controls.
-            if args and args[0] == "send" and proc.returncode == 75 and message.startswith("STARLING_NOT_SENT:"):
+            if args and args[0] == "send" and proc.returncode == 75 and message.startswith("KZC_NOT_SENT:"):
                 raise StarlingNotSent(message)
             validation_refusals = {
                 (2, "Refusing an unsupported control command"),

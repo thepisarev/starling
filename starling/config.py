@@ -49,9 +49,11 @@ class Config:
     poll_seconds: float
     workspaces_dir: Path = Path("~/workspaces")
     claude_projects_dir: Path = Path("~/.claude/projects")
-    status_dir: Path = Path("~/.local/state/starling/statusline")
+    status_dir: Path = Path("~/.local/state/kzc/statusline")
     max_attachment_bytes: int = CLOUD_ATTACHMENT_BYTES
     telegram_api_base: str | None = None
+    # An animated custom emoji for the live status pulse (the bot owner needs Premium).
+    pulse_emoji_id: str | None = None
 
     @property
     def state_db(self) -> Path:
@@ -81,7 +83,7 @@ class Config:
     def from_env(cls) -> Config:
         data_dir = Path(
             os.environ.get(
-                "STARLING_TELEGRAM_DATA_DIR",
+                "KZC_TELEGRAM_DATA_DIR",
                 "~/.local/share/starling-telegram",
             )
         ).expanduser()
@@ -91,7 +93,7 @@ class Config:
             telegram_bot_token=_required("TELEGRAM_BOT_TOKEN"),
             allowed_user_id=int(_required("ALLOWED_USER_ID")),
             starling_bin=Path(
-                os.environ.get("STARLING_BIN", "~/.local/bin/starling")
+                os.environ.get("STARLING_BIN", "~/.local/bin/kzc")
             ).expanduser(),
             data_dir=data_dir,
             groq_api_key=os.environ.get("STT_API_KEY", os.environ.get("GROQ_API_KEY", "")).strip(),
@@ -115,9 +117,10 @@ class Config:
             ).expanduser(),
             status_dir=Path(
                 os.environ.get(
-                    "STARLING_STATUS_DIR", "~/.local/state/starling/statusline"
+                    "KZC_STATUS_DIR", "~/.local/state/kzc/statusline"
                 )
             ).expanduser(),
             max_attachment_bytes=_attachment_limit(api_base),
             telegram_api_base=api_base,
+            pulse_emoji_id=(os.environ.get("PULSE_EMOJI_ID", "").strip() if os.environ.get("PULSE_EMOJI_ID", "").strip().isdigit() else None),
         )

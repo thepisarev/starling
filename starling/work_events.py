@@ -8,12 +8,13 @@ from pathlib import Path
 
 from .display import ACTIVITY_MAX_AGE
 from .events import redact
-from .i18n import tr
 
 TOOL = {"PreToolUse", "PostToolUse", "PostToolUseFailure"}
 AGENT = {"SubagentStart", "SubagentStop"}
 TASK = {"TaskCreated", "TaskCompleted"}
-BACKGROUND_TOOLS = {"Agent", "Task", "TaskCreate"}
+TASK_TOOLS = {"TaskCreate", "TaskUpdate", "TodoWrite"}
+BACKGROUND_TOOLS = {"Agent", "Task"} | TASK_TOOLS
+ACTION = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*(?: [A-Za-z0-9_][A-Za-z0-9_.+-]*)?")
 
 STEP_SIGNS = {
     "command": "❯", "read": "≡", "edit": "✎", "write": "✎", "grep": "⌕", "glob": "⌕",
@@ -35,8 +36,19 @@ def mcp_server(name):
     return name.split("__", 2)[1] or "MCP"
 
 
+def format_step(kind, value, token=""):
+    value = redact(value.replace(token, "[REDACTED]") if token else value)
+    value = MCP_NAME.sub(lambda match: mcp_server(match[0]), value)
+    value = QUOTED_PATH.sub(lambda match: match[1] + Path(match["path"]).name + match[1], value)
+    value = FULL_PATH.sub(lambda match: Path(match[0]).name, value)
+    if kind == "command":
+        value = RELATIVE_PATH.sub(lambda match: Path(match[0]).name, value)
+    value = " ".join(EMOJI.sub("", value).splitlines()).strip()
+    return f"{STEP_SIGNS.get(kind, '◇')} {value}" if value else ""
+
+
 def describe_step(row, token=""):
-    """Format only the bounded hook description or the tool name on schema drift."""
+    """Format the hook description or, for non-Bash tools, the tool name."""
     kind = row.get("kind")
     value = row.get("desc")
     name = row.get("tool_name", "")
@@ -50,19 +62,21 @@ def describe_step(row, token=""):
         kind, value = "plain", name
     elif kind == "read" and name == "WebFetch":
         kind = "web_fetch"
-    value = value or ""
-    value = redact(value.replace(token, "<token>") if token else value)
-    value = MCP_NAME.sub(lambda match: mcp_server(match[0]), value)
-    value = QUOTED_PATH.sub(lambda match: match[1] + Path(match["path"]).name + match[1], value)
-    value = FULL_PATH.sub(lambda match: Path(match[0]).name, value)
-    if kind == "command":
-        value = RELATIVE_PATH.sub(lambda match: Path(match[0]).name, value)
-    value = " ".join(EMOJI.sub("", value).splitlines()).strip()
-    if not value and kind == "command":
-        value = tr("step.command")
-    failed = row.get("hook_event_name") == "PostToolUseFailure" or row.get("result") == "err"
-    sign = "✗" if failed else STEP_SIGNS.get(kind, "◇")
-    return f"{sign} {value}".rstrip()
+    label = format_step(kind, value or "", token)
+    if row.get("hook_event_name") == "PostToolUseFailure" or row.get("result") == "err":
+        return "✗" + label[1:]
+    return label
+
+
+def task_fields(record):
+    fields = {}
+    for field, limit in (("task_id", 256), ("task_subject", 120), ("task_active_form", 120)):
+        value = record.get(field)
+        if isinstance(value, str) and 0 < len(value) <= limit and value.splitlines() == [value]:
+            fields[field] = value
+    if record.get("task_status") in ("in_progress", "completed"):
+        fields["task_status"] = record["task_status"]
+    return fields
 
 
 def read_events(directory: Path, session: str, generation: str, *, since=0, now=None):
@@ -82,7 +96,7 @@ def read_events(directory: Path, session: str, generation: str, *, since=0, now=
             record = json.loads(raw)
             if not isinstance(record, dict):
                 continue
-            if record.get("_starling_id") != session or record.get("session_id") != generation:
+            if record.get("_kzc_id") != session or record.get("session_id") != generation:
                 continue
             stamp = record.get("_created_at")
             if type(stamp) not in (float, int) or not floor <= stamp <= now:
@@ -90,7 +104,7 @@ def read_events(directory: Path, session: str, generation: str, *, since=0, now=
             kind = record.get("hook_event_name")
             if kind not in TOOL | AGENT | TASK | {"PostToolBatch", "UserPromptSubmit"}:
                 continue
-            row = {k: record[k] for k in ("_starling_id", "_created_at", "session_id", "hook_event_name")}
+            row = {k: record[k] for k in ("_kzc_id", "_created_at", "session_id", "hook_event_name")}
             for field in ("tool_name", "target", "tool_use_id", "agent_id", "agent_type", "task_id", "turn_id"):
                 value = record.get(field)
                 if isinstance(value, str) and 0 < len(value) <= 256:
@@ -105,6 +119,14 @@ def read_events(directory: Path, session: str, generation: str, *, since=0, now=
                 continue
             if record.get("result") in ("ok", "err"):
                 row["result"] = record["result"]
+            if kind in TOOL and row.get("tool_name") == "Bash":
+                action = record.get("tool_action")
+                if isinstance(action, str) and len(action) <= 40 and ACTION.fullmatch(action):
+                    row["tool_action"] = action
+            if kind in TOOL and row.get("tool_name") in TASK_TOOLS:
+                row.update(task_fields(record))
+                if row["tool_name"] == "TodoWrite" and isinstance(record.get("tasks"), list):
+                    row["tasks"] = [task_fields(task) for task in record["tasks"][:64] if isinstance(task, dict)]
             if type(record.get("duration_ms")) is int and 0 <= record["duration_ms"] <= 2**40:
                 row["duration_ms"] = record["duration_ms"]
             rows.append(row)

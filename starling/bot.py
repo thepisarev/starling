@@ -270,7 +270,7 @@ class Bridge:
             # on upgrade, keeping the timestamps for pacing.
             self.state.set_setting("delivery_paused", "0")
             self.state.set_setting("delivery_warning_at", "")
-        self.starling_state_root = Path(os.environ.get("STARLING_STATE_DIR") or "~/.local/state/starling").expanduser()
+        self.starling_state_root = Path(os.environ.get("KZC_STATE_DIR") or "~/.local/state/kzc").expanduser()
         self.state.migrate_pending_attachment_prompts(self.starling_state_root)
         self.message_ledger = MessageLedger(self.state, config.allowed_user_id)
         self.outbound = OutboundLimiter(message_ledger=self.message_ledger)
@@ -305,7 +305,7 @@ class Bridge:
         self.session_failures: defaultdict[str, int] = defaultdict(int)
         self.starling = StarlingClient(config.starling_bin, fast=None if os.environ.get("STARLING_FAST_SEND") == "0" else FastSender(
             self.starling_state_root,
-            Path(os.environ.get("STARLING_HOOK") or "~/.local/libexec/starling-hook").expanduser()))
+            Path(os.environ.get("KZC_HOOK") or "~/.local/libexec/kzc-hook").expanduser()))
         if self.starling.fast is not None:
             self.starling.fast.claude_projects = config.claude_projects_dir.expanduser()
         self.whisper = GroqWhisper(
@@ -483,8 +483,8 @@ class Bridge:
         # Process/service death without a filesystem change is caught by the
         # mandatory full poll. Do not derive ownership inside the bridge.
         home = Path.home()
-        roots = (home / ".local/state/starling/sessions",
-                 home / ".local/state/starling/tmux", home / ".claude/sessions",
+        roots = (home / ".local/state/kzc/sessions",
+                 home / ".local/state/kzc/tmux", home / ".claude/sessions",
                  home / ".claude/projects")
         values = []
         for root in roots:
@@ -1683,7 +1683,7 @@ class Bridge:
         await self._rebase_delivery_cursors(sessions)
         self.state.set_setting("muted", "1")
         # Keep a narrow heartbeat for AskUserQuestion in an attached tmux.
-        # starling-hook ignores all other events while tmux-only exists.
+        # kzc-hook ignores all other events while tmux-only exists.
         self.activate_hooks()
         (self.config.data_dir / "tmux-only").touch(mode=0o600, exist_ok=True)
         (self.config.data_dir / "tmux-only").chmod(0o600)
@@ -2575,7 +2575,7 @@ class Bridge:
                 try:
                     if result is not False:
                         await self._edit_choice(update.callback_query, str(
-                            payload.get("session_id") or payload.get("starling_id") or ""
+                            payload.get("session_id") or payload.get("kzc_id") or ""
                         ))
                     elif action == "attachment_auto_mode_not_now":
                         # Retain the same unconsumed token after a temporary
@@ -4879,7 +4879,7 @@ class Bridge:
     async def _run_action(
         self, update: Update, action: str, payload: dict[str, object]
     ) -> bool | None:
-        action_session = str(payload.get("session_id") or payload.get("starling_id") or "")
+        action_session = str(payload.get("session_id") or payload.get("kzc_id") or "")
         if action.startswith("attachment_"):
             return await self._attachment_action(update, action, payload)
         if action in {"tui_choose", "tui_choose_confirm", "tui_choose_decline"}:
@@ -5523,7 +5523,7 @@ class Bridge:
             return None
         return {
             "event_id": event_id,
-            "session_id": str(event.get("_starling_id") or ""),
+            "session_id": str(event.get("_kzc_id") or ""),
             "title": title,
             "questions": questions[:4],
             "index": 0,
@@ -5554,7 +5554,7 @@ class Bridge:
                     write_decision(self.config.decisions_dir, event_id, "deny")
                 path.unlink(missing_ok=True)
                 continue
-            title = str(event.get("_starling_id") or BRIDGE_NAME)
+            title = str(event.get("_kzc_id") or BRIDGE_NAME)
             payload = self._question_payload_from_event(event_id, event, title)
             if payload is None:
                 write_decision(self.config.decisions_dir, event_id, "deny")
@@ -5570,7 +5570,7 @@ class Bridge:
     async def _advance_question(
         self, update: Update, payload: dict[str, object], answer: str
     ) -> bool:
-        reply_session_id = str(payload.get("session_id") or payload.get("starling_id") or "")
+        reply_session_id = str(payload.get("session_id") or payload.get("kzc_id") or "")
         current = self._current_question(payload)
         if current is None:
             await self._reply_ephemeral(update, tr('bridge.question.expired'), session_id=str(payload.get("session_id") or ""))
@@ -5613,7 +5613,7 @@ class Bridge:
     async def _finish_question(
         self, update: Update, payload: dict[str, object], *, allow: bool
     ) -> bool:
-        reply_session_id = str(payload.get("session_id") or payload.get("starling_id") or "")
+        reply_session_id = str(payload.get("session_id") or payload.get("kzc_id") or "")
         event_id = str(payload.get("event_id") or "")
         try:
             won = write_decision(
@@ -5683,7 +5683,7 @@ class Bridge:
         allow: bool,
         content: dict[str, object] | None = None,
     ) -> bool:
-        reply_session_id = str(payload.get("session_id") or payload.get("starling_id") or "")
+        reply_session_id = str(payload.get("session_id") or payload.get("kzc_id") or "")
         if time.time() > float(payload.get("expires_at") or 0):
             self.state.clear_pending_question(str(payload.get("event_id") or ""))
             await self._session_reply(update, reply_session_id, tr('bridge.mcp.expired'))
@@ -7224,7 +7224,7 @@ class Bridge:
                     if matched:
                         pending = True, result
                 if kind == "effort" and fresh and previous_effort in EFFORT_LEVELS:
-                    # The raw session field is reliable; _starling_snapshot.effort
+                    # The raw session field is reliable; _kzc_snapshot.effort
                     # can be inherited from global settings and is not proof.
                     raw_effort = snapshot.get("effort") if snapshot else None
                     effective_effort = raw_effort.get("level") if isinstance(raw_effort, dict) else None
@@ -9210,11 +9210,11 @@ class Bridge:
     async def _tell_claude_to_retry(self, payload: dict[str, object], update: Update) -> bool:
         """Явное указание в сессию: повтори ровно это. Без него модель
         переформулирует вызов, ключ не совпадает, и разрешение пропадает."""
-        starling_id = str(payload.get("starling_id") or "")
+        kzc_id = str(payload.get("kzc_id") or "")
         instruction = str(payload.get("instruction") or "")
-        if not starling_id or not instruction:
+        if not kzc_id or not instruction:
             return False
-        await self._enqueue_prompt(update, starling_id, instruction, switch_active=False)
+        await self._enqueue_prompt(update, kzc_id, instruction, switch_active=False)
         return True
 
     async def _late_exact_retry(
@@ -9256,18 +9256,18 @@ class Bridge:
                     self.state.set_setting(completed_key, "1")
                 self.state.invalidate_action_group(f"permission:{event_id}")
             if uncertain:
-                await self._session_reply(update, str(payload.get("session_id") or payload.get("starling_id") or ""),
+                await self._session_reply(update, str(payload.get("session_id") or payload.get("kzc_id") or ""),
                     tr("permission.interrupted")
                 )
                 return True
             if already_granted:
-                await self._session_reply(update, str(payload.get("session_id") or payload.get("starling_id") or ""), tr("permission.already_granted"))
+                await self._session_reply(update, str(payload.get("session_id") or payload.get("kzc_id") or ""), tr("permission.already_granted"))
                 return True
         except (OSError, ValueError) as exc:
-            await self._session_reply(update, str(payload.get("session_id") or payload.get("starling_id") or ""), tr("permission.grant_failed", exc=exc))
+            await self._session_reply(update, str(payload.get("session_id") or payload.get("kzc_id") or ""), tr("permission.grant_failed", exc=exc))
             return False
         told = await self._tell_claude_to_retry(payload, update)
-        notice = await self._session_reply(update, str(payload.get("session_id") or payload.get("starling_id") or ""),
+        notice = await self._session_reply(update, str(payload.get("session_id") or payload.get("kzc_id") or ""),
             tr("permission.late_queued" if told else "permission.late_manual")
         )
         self._mark_dismissable(update, notice)
@@ -9282,7 +9282,7 @@ class Bridge:
         *,
         retry_payload: dict[str, object] | None = None,
     ) -> InlineKeyboardMarkup:
-        session_id = str((event or {}).get("_starling_id") or (retry_payload or {}).get("starling_id") or "")
+        session_id = str((event or {}).get("_kzc_id") or (retry_payload or {}).get("kzc_id") or "")
         group_id = f"permission:{event_id}"
         late = event_name == "PermissionDenied"
         ttl_cap = 330 + (self.LATE_RETRY_SECONDS if late else 0)
@@ -9293,16 +9293,16 @@ class Bridge:
             payload: dict[str, object] = {
                 "event_id": event_id,
                 "event_name": event_name,
-                "starling_id": session_id,
+                "kzc_id": session_id,
                 "decision": decision,
                 "expires_at": expires_at,
             }
             if late and event is not None:
-                payload["starling_id"] = str(event.get("_starling_id") or "")
+                payload["kzc_id"] = str(event.get("_kzc_id") or "")
                 payload["approval_key"] = approval_key(event)
                 payload["instruction"] = retry_instruction(event)
             elif late and retry_payload is not None:
-                for key in ("starling_id", "approval_key", "instruction"):
+                for key in ("kzc_id", "approval_key", "instruction"):
                     if key in retry_payload:
                         payload[key] = retry_payload[key]
             tokens[decision] = self.state.create_action(
@@ -9344,7 +9344,7 @@ class Bridge:
         if chat_id is None:
             return False
         event_name = str(event.get("hook_event_name") or "")
-        session_id = str(event.get("_starling_id") or "")
+        session_id = str(event.get("_kzc_id") or "")
         if event_name == "Notification" and (event.get("notification_type") == "idle_prompt"
                 or str(event.get("message") or "").startswith("Claude is waiting for your input")):
             return True
@@ -10181,8 +10181,8 @@ class Bridge:
                 str(self.starling.executable), command, session_id, *args,
                 stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
-                env=dict(os.environ, STARLING_DEADLINE_MONOTONIC=str(deadline),
-                         STARLING_WAITING_REGISTRY_EPOCH=registry_epoch, STARLING_WAITING_TOKEN=waiting_token),
+                env=dict(os.environ, KZC_DEADLINE_MONOTONIC=str(deadline),
+                         KZC_WAITING_REGISTRY_EPOCH=registry_epoch, KZC_WAITING_TOKEN=waiting_token),
             )
             await self.starling._communicate(process, timeout=max(0.001, deadline - time.monotonic()))
         except (OSError, asyncio.TimeoutError):
@@ -11005,7 +11005,7 @@ class Bridge:
                 event = json.loads(marker.read_bytes())
                 if not isinstance(event, dict) or event.get("agent_id") or not all(
                     isinstance(event.get(field), str) and event[field]
-                    for field in ("_starling_id", "_bridge_event_id", "session_id", "transcript_path")
+                    for field in ("_kzc_id", "_bridge_event_id", "session_id", "transcript_path")
                 ):
                     marker.unlink(missing_ok=True)
                     continue
@@ -11014,7 +11014,7 @@ class Bridge:
                                                   or not 0 < prompt_offset < 2**63):
                     marker.unlink(missing_ok=True)
                     continue
-                session_id = event["_starling_id"]
+                session_id = event["_kzc_id"]
                 stamp = float(event["_created_at"])
                 event_id = event["_bridge_event_id"]
                 if (not math.isfinite(stamp) or stamp <= muted_until or not 0 <= time.time() - stamp <= 600

@@ -172,7 +172,7 @@ def permission_timeout() -> int:
     # Mirror of the standalone hook: leave room for its 15s control barrier
     # inside hooks.json's 330s process limit.
     try:
-        return max(1, min(int(os.environ.get("STARLING_PERMISSION_TIMEOUT", "300")), 300))
+        return max(1, min(int(os.environ.get("KZC_PERMISSION_TIMEOUT", "300")), 300))
     except ValueError:
         return 300
 
@@ -244,7 +244,7 @@ def approval_input(tool_name: object, tool_input: object) -> object:
 
     Для Bash — только сама команда: описание, таймаут и фон Claude при повторе
     пересказывает своими словами, а классификатор судит по команде. Зеркало
-    этой функции живёт в starling-hook; паритет проверяет тест.
+    этой функции живёт в kzc-hook; паритет проверяет тест.
     """
     if tool_name == "Bash" and isinstance(tool_input, dict):
         # Отбрасываем только пересказ и тайминг; всё, что меняет ЧТО и КАК
@@ -268,7 +268,7 @@ def approval_key(event: dict[str, Any]) -> str:
 
 
 def write_approval(approvals_dir: Path, key: str, ttl: int = APPROVAL_TTL_SECONDS) -> None:
-    """Одноразовое разрешение на точный повтор — тот же файл, что пишет starling-hook."""
+    """Одноразовое разрешение на точный повтор — тот же файл, что пишет kzc-hook."""
     approvals_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     destination = approvals_dir / f"{key}.json"
     temporary = approvals_dir / f".{key}.{uuid.uuid4().hex}.tmp"

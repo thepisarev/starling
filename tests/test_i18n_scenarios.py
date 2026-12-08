@@ -58,7 +58,7 @@ class EnglishInterfaceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_question_and_permission(self):
         async def receive(name, tool, fields):
-            event = {"hook_event_name": name, "tool_name": tool, "tool_input": fields, "_starling_id": "s-one"}
+            event = {"hook_event_name": name, "tool_name": tool, "tool_input": fields, "_kzc_id": "s-one"}
             await self.bridge._handle_event(self.context, str(uuid.uuid4()), event, titles={"s-one": "Orchard"})
             card = self.bot.sent[-1]
             return card["text"], self.assert_english(card["text"], card["reply_markup"])

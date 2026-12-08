@@ -27,7 +27,7 @@ def load_snapshot(status_dir: Path, claude_session_id: str) -> dict[str, Any] | 
 
 
 def context_percentage(snapshot: dict[str, Any]) -> int | None:
-    normalized = snapshot.get("_starling_snapshot") or {}
+    normalized = snapshot.get("_kzc_snapshot") or {}
     if isinstance(normalized, dict):
         value = _number(normalized.get("context_used_percentage"))
         if value is not None:
@@ -58,7 +58,7 @@ def context_percentage(snapshot: dict[str, Any]) -> int | None:
 
 def context_tokens(snapshot: dict[str, Any]) -> tuple[int | None, int | None]:
     window = snapshot.get("context_window") or {}
-    normalized = snapshot.get("_starling_snapshot") or {}
+    normalized = snapshot.get("_kzc_snapshot") or {}
     if not isinstance(window, dict):
         window = {}
     if not isinstance(normalized, dict):
@@ -90,7 +90,7 @@ def model_name(snapshot: dict[str, Any]) -> str:
 
 
 def effort_level(snapshot: dict[str, Any]) -> str:
-    normalized = snapshot.get("_starling_snapshot") or {}
+    normalized = snapshot.get("_kzc_snapshot") or {}
     if isinstance(normalized, dict) and normalized.get("effort"):
         return str(normalized["effort"])
     effort = snapshot.get("effort") or {}
@@ -100,7 +100,7 @@ def effort_level(snapshot: dict[str, Any]) -> str:
 
 
 def captured_at(snapshot: dict[str, Any]) -> float | None:
-    normalized = snapshot.get("_starling_snapshot") or {}
+    normalized = snapshot.get("_kzc_snapshot") or {}
     if not isinstance(normalized, dict):
         return None
     return _number(normalized.get("captured_at"))
@@ -123,7 +123,7 @@ def format_context(snapshot: dict[str, Any], title: str) -> str:
         lines.append(tr('context_used', used=percentage, remaining=max(0, 100 - percentage)))
     else:
         lines.append(tr('context_percent', used=percentage, remaining=max(0, 100 - percentage)))
-    normalized = snapshot.get("_starling_snapshot") or {}
+    normalized = snapshot.get("_kzc_snapshot") or {}
     if isinstance(normalized, dict):
         five = _integer(normalized.get("five_hour_used_percentage"))
         week = _integer(normalized.get("seven_day_used_percentage"))

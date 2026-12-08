@@ -57,7 +57,7 @@ class BridgeRegressions(unittest.IsolatedAsyncioTestCase):
             before_response = bridge.state.cursor("s-one")
             pending = bridge.state.transcript_pending_tools("s-one", str(current), "new").values
             self.assertIn("file-new", pending)
-            event = {"hook_event_name": "Stop", "_starling_id": "s-one", "session_id": "old", "transcript_path": str(old)}
+            event = {"hook_event_name": "Stop", "_kzc_id": "s-one", "session_id": "old", "transcript_path": str(old)}
             await bridge._handle_event(app, "old-stop", event, titles={})
             self.assertEqual(bridge.state.live_cursor("s-one"), before_live)
             self.assertEqual(bridge.state.cursor("s-one"), before_response)
@@ -124,7 +124,7 @@ class BridgeRegressions(unittest.IsolatedAsyncioTestCase):
             for explicit in (None, time.time() + 12):
                 if explicit is not None:
                     event["_permission_deadline"] = explicit
-                with patch.dict("os.environ", {"STARLING_PERMISSION_TIMEOUT": "17"}):
+                with patch.dict("os.environ", {"KZC_PERMISSION_TIMEOUT": "17"}):
                     await bridge._handle_event(app, event["_bridge_event_id"], event, titles={})
                 token = app.bot.reply_markups[-1].inline_keyboard[0][0].callback_data.removeprefix("action:")
                 _, payload = bridge.state.consume_action(token)

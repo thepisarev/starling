@@ -300,13 +300,13 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_sender_payload_is_accepted_by_outbox_importer(self):
         workspace = self.config.workspaces_dir
         workspace.mkdir()
-        metadata = self.root / ".local/state/starling/sessions"
+        metadata = self.root / ".local/state/kzc/sessions"
         metadata.mkdir(parents=True)
         (metadata / "s-one.json").write_text(json.dumps({"workdir": str(workspace)}), encoding="utf-8")
         source = workspace / "real-report.txt"
         source.write_text("report", encoding="utf-8")
-        env = dict(os.environ, HOME=str(self.root), STARLING_SESSION_ID="s-one",
-                   STARLING_TELEGRAM_DATA_DIR=str(self.config.data_dir), PYTHONDONTWRITEBYTECODE="1")
+        env = dict(os.environ, HOME=str(self.root), KZC_SESSION_ID="s-one",
+                   KZC_TELEGRAM_DATA_DIR=str(self.config.data_dir), PYTHONDONTWRITEBYTECODE="1")
         sender = bridge_script("bin/starling-telegram-send")
         run = subprocess.run([sys.executable, str(sender), str(source)], cwd=workspace,
                              env=env, capture_output=True, text=True, check=False)
@@ -727,12 +727,12 @@ class SenderSequenceTests(unittest.TestCase):
             root = Path(directory)
             workspace = root / "workspace"
             workspace.mkdir()
-            metadata = root / ".local/state/starling/sessions"
+            metadata = root / ".local/state/kzc/sessions"
             metadata.mkdir(parents=True)
             (metadata / "s-test.json").write_text(json.dumps({"workdir": str(workspace)}), encoding="utf-8")
             data = root / "data"
-            env = dict(os.environ, HOME=str(root), STARLING_SESSION_ID="s-test",
-                       STARLING_TELEGRAM_DATA_DIR=str(data), PYTHONDONTWRITEBYTECODE="1")
+            env = dict(os.environ, HOME=str(root), KZC_SESSION_ID="s-test",
+                       KZC_TELEGRAM_DATA_DIR=str(data), PYTHONDONTWRITEBYTECODE="1")
             sender = bridge_script("bin/starling-telegram-send")
             for filename in ("first.txt", "second.txt"):
                 (workspace / filename).write_text(filename, encoding="utf-8")

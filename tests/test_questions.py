@@ -298,7 +298,7 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
             helper = bridge_script("libexec/starling-question-tmux")
             env = os.environ.copy()
             env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-            env["STARLING_TELEGRAM_DATA_DIR"] = str(root)
+            env["KZC_TELEGRAM_DATA_DIR"] = str(root)
             result = subprocess.run(
                 [sys.executable, str(helper), event_id],
                 input="1\n",
@@ -363,7 +363,7 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
                 json.dumps(
                     {
                         "_bridge_event_id": event_id,
-                        "_starling_id": "s-one",
+                        "_kzc_id": "s-one",
                         "_created_at": time.time(),
                         "hook_event_name": "PreToolUse",
                         "tool_name": "AskUserQuestion",

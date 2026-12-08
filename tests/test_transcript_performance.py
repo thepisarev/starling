@@ -35,10 +35,14 @@ class TranscriptPerformanceTests(unittest.IsolatedAsyncioTestCase):
             bridge.state.set_owner_chat(1)
             bridge.starling = test_watcher.FakeStarling([info])
             app = SimpleNamespace(bot=test_watcher.FakeBot())
+            end_of_history = path.stat().st_size
             with patch("starling.bot.read_assistant_records", wraps=read_assistant_records) as read:
                 await bridge._watch_once(app, [info])
                 self.assertTrue(read.call_args_list)
                 self.assertTrue(all(call.args[1] > 0 for call in read.call_args_list))
+            self.assertEqual(bridge.state.cursor("s-one")["byte_offset"], end_of_history)
+            self.assertEqual(bridge.state.live_cursor("s-one")["byte_offset"], end_of_history)
+            self.assertEqual(app.bot.messages, [])
             await bridge._watch_once(app, [info])
             with patch.object(bridge, "_scan_live_transcript", side_effect=AssertionError("idle scan")), \
                     patch.object(bridge.state, "ready_transcript_records", side_effect=AssertionError("idle payload read")):
@@ -150,7 +154,7 @@ class TranscriptPerformanceTests(unittest.IsolatedAsyncioTestCase):
             await bridge._watch_once(app, [info])
             self.assertEqual(app.bot.messages, [(1, "Final")])
             delivered = await bridge._handle_event(app, "large-stop", {
-                "hook_event_name": "Stop", "_starling_id": "s-one", "session_id": "c",
+                "hook_event_name": "Stop", "_kzc_id": "s-one", "session_id": "c",
                 "transcript_path": str(path), "last_assistant_message": "Final",
                 "_created_at": time.time(), "_transcript_size": path.stat().st_size,
             }, titles={})
@@ -188,7 +192,7 @@ class TranscriptPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 claude_session_id="c", transcript=str(alias), status="busy"))
             self.assertEqual(app.bot.messages, [])
             delivered = await bridge._handle_event(app, "swapped-stop", {
-                "hook_event_name": "Stop", "_starling_id": "s-one", "session_id": "c",
+                "hook_event_name": "Stop", "_kzc_id": "s-one", "session_id": "c",
                 "transcript_path": str(alias), "last_assistant_message": "foreign old history",
                 "_created_at": time.time(),
             }, titles={})

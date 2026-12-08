@@ -162,7 +162,7 @@ class WatermarkSafetyTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(stamp=stamp):
                 self.pending_cursor()
                 await self.bridge._handle_event(self.app, str(uuid.uuid4()), {
-                    '_starling_id': 's-live', 'hook_event_name': 'Stop',
+                    '_kzc_id': 's-live', 'hook_event_name': 'Stop',
                     'session_id': self.info['claude']['sessionId'],
                     'transcript_path': str(self.path), '_created_at': stamp,
                     'timestamp': iso(stamp), 'last_assistant_message': 'STALE HOOK ANSWER',
@@ -262,7 +262,7 @@ class WatermarkSafetyTests(unittest.IsolatedAsyncioTestCase):
                     self.bridge.live_owners = None
                     self.bridge.starling = SimpleNamespace(list_sessions=AsyncMock(
                         side_effect=OSError('registry down') if failure else None, return_value=[]))
-                    event = {'_starling_id': 's-unlisted', '_created_at': time.time(),
+                    event = {'_kzc_id': 's-unlisted', '_created_at': time.time(),
                              'hook_event_name': kind, 'tool_name': 'Bash',
                              'tool_input': {'command': 'pwd'}, 'message': 'choose'}
                     if kind == 'AskUserQuestion':
@@ -281,7 +281,7 @@ class WatermarkSafetyTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(failure=failure):
                 event_id = str(uuid.uuid4())
                 (self.config.events_dir / (event_id + '.json')).write_text(json.dumps({
-                    '_bridge_event_id': event_id, '_starling_id': 's-live', '_created_at': time.time(),
+                    '_bridge_event_id': event_id, '_kzc_id': 's-live', '_created_at': time.time(),
                     'hook_event_name': 'PermissionRequest', 'tool_name': 'Bash',
                     'tool_input': {'command': 'pwd'},
                 }))

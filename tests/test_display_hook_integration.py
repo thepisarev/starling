@@ -46,14 +46,14 @@ class DisplayHookIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await bridge._baseline_session(session)
 
             def hook(event, **fields):
-                command = [sys.executable, "-B", str(bridge_script("libexec/starling-hook"))]
+                command = [sys.executable, "-B", str(bridge_script("libexec/kzc-hook"))]
                 if event == "MessageDisplay":
-                    command = [sys.executable, "-S", "-I", str(bridge_script("libexec/starling-display-hook"))]
+                    command = [sys.executable, "-S", "-I", str(bridge_script("libexec/kzc-display-hook"))]
                 result = subprocess.run(
                     command, input=json.dumps({"session_id": generation, "transcript_path": str(transcript),
                                                "hook_event_name": event, **fields}), text=True,
-                    env={**os.environ, "HOME": directory, "STARLING_TELEGRAM_DATA_DIR": str(config.data_dir),
-                         "STARLING_HOOK_TESTING": "1"}, capture_output=True, check=True, timeout=5,
+                    env={**os.environ, "HOME": directory, "KZC_TELEGRAM_DATA_DIR": str(config.data_dir),
+                         "KZC_HOOK_TESTING": "1"}, capture_output=True, check=True, timeout=5,
                 )
                 if event == "MessageDisplay":
                     self.assertEqual((result.stdout, result.stderr), ("", ""))

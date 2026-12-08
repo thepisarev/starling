@@ -8,8 +8,8 @@
     "install": ".local/bin/starling"
   },
   {
-    "source": "libexec/starling-session-run",
-    "install": ".local/libexec/starling-session-run"
+    "source": "libexec/kzc-session-run",
+    "install": ".local/libexec/kzc-session-run"
   },
   {
     "source": "bin/starling-telegram-send",
@@ -17,19 +17,19 @@
   },
   {
     "source": "config/tmux.conf",
-    "install": ".config/starling/tmux.conf"
+    "install": ".config/kzc/tmux.conf"
   },
   {
-    "source": "config/starling.slice",
-    "install": ".config/systemd/user/starling.slice"
+    "source": "config/kzc.slice",
+    "install": ".config/systemd/user/kzc.slice"
   },
   {
-    "source": "libexec/starling-display-hook",
-    "install": ".local/libexec/starling-display-hook"
+    "source": "libexec/kzc-display-hook",
+    "install": ".local/libexec/kzc-display-hook"
   },
   {
-    "source": "libexec/starling-hook",
-    "install": ".local/libexec/starling-hook"
+    "source": "libexec/kzc-hook",
+    "install": ".local/libexec/kzc-hook"
   },
   {
     "source": "libexec/starling-question-tmux",

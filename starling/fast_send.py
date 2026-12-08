@@ -432,7 +432,7 @@ class FastSender:
             raise Fallback("this delivery already has a receipt")
         try:
             fields = self._tmux(socket, "display-message", "-p", "-t", "main",
-                                "#{pane_id} #{window_id} #{pane_input_off} #{@starling_control_operation}").split()
+                                "#{pane_id} #{window_id} #{pane_input_off} #{@kzc_control_operation}").split()
         except (OSError, subprocess.TimeoutExpired) as error:
             raise NotSent(tr('transport.tmux_unavailable', error=error)) from None
         if len(fields) != 3 or fields[2] != "0":
@@ -465,7 +465,7 @@ class FastSender:
                              "ack": 0.0, "extra_enters": 0.0}
 
         payload_name = ".send." + secrets.token_hex(8)
-        buffer = f"starling-{session_id}-{os.getpid()}-{secrets.token_hex(4)}"
+        buffer = f"kzc-{session_id}-{os.getpid()}-{secrets.token_hex(4)}"
         marker = {"session_id": session_id, "operation": buffer,
                   "payload": str(self.state_dir / payload_name), "delivery_id": delivery_id,
                   "pane_id": pane, "pasting": False, "chip_owned": False}
@@ -540,10 +540,10 @@ class FastSender:
                 socket, "if-shell", "-F", "-t", "main",
                 f"#{{&&:#{{==:#{{pane_id}},{pane}}},#{{==:#{{window_id}},{window}}}}}",
                 f"select-pane -e -t {pane} ; paste-buffer -p -d -b {buffer} -t {pane} ; select-pane -d -t {pane}",
-                "display-message -p STARLING_PANE_CHANGED")
+                "display-message -p KZC_PANE_CHANGED")
         except (OSError, subprocess.TimeoutExpired) as error:
             raise Unproven(tr('transport.paste_incomplete', error=error)) from None
-        if result.strip() == "STARLING_PANE_CHANGED":
+        if result.strip() == "KZC_PANE_CHANGED":
             try:
                 withdraw()
                 self._tmux(socket, "delete-buffer", "-b", buffer)

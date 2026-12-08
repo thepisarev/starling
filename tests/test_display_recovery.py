@@ -36,7 +36,7 @@ class DisplayRecoveryTests(unittest.IsolatedAsyncioTestCase):
         key = hashlib.sha256(b"s-live").hexdigest()[:16]
         suffix = "stop.json" if name == "Stop" else "json"
         path = directory / f"{int(stamp * 1e9):020d}-{key}-{uuid.uuid4().hex}.{suffix}"
-        path.write_text(json.dumps({"_starling_id": "s-live", "_created_at": stamp,
+        path.write_text(json.dumps({"_kzc_id": "s-live", "_created_at": stamp,
             "session_id": self.path.stem, "hook_event_name": name, **fields}))
         return path
 

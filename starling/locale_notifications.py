@@ -1,8 +1,6 @@
 """Telegram delivery, hook cards and command menu translations."""
 
 RU = {
-    "step.command": "команда",
-    "work.thinking": "думает",
     "work.ended": "Ход завершён",
     "work.minutes": "{minutes} мин",
     "input.text": "Текст",
@@ -132,8 +130,6 @@ RU = {
 }
 
 EN = {
-    "step.command": "command",
-    "work.thinking": "thinking",
     "work.ended": "Turn finished",
     "work.minutes": "{minutes} min",
     "input.text": "Text",

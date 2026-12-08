@@ -11,14 +11,14 @@ from bridge_paths import bridge_script
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-SLICE = "/user.slice/user-2001.slice/user@2001.service/starling.slice"
+SLICE = "/user.slice/user-2001.slice/user@2001.service/kzc.slice"
 PANE = f"0::{SLICE}/tmux-spawn-f7067b66-a5b2-4bab-ab44-2e18294e2b05.scope\n"
 LOGIN = "0::/user.slice/user-2001.slice/session-496.scope\n"
 SESSION = "s-20261104-091306-4d86"
 
 
 def load_hook():
-    loader = importlib.machinery.SourceFileLoader("starling_hook_session_id", str(bridge_script("libexec/starling-hook")))
+    loader = importlib.machinery.SourceFileLoader("starling_hook_session_id", str(bridge_script("libexec/kzc-hook")))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
@@ -33,13 +33,13 @@ class SessionIdTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.cgroup = self.root / "cgroup"
         self.units = self.root / "fs"
-        (self.units / SLICE.lstrip("/") / f"starling-{SESSION}.service").mkdir(parents=True)
+        (self.units / SLICE.lstrip("/") / f"kzc-{SESSION}.service").mkdir(parents=True)
 
     def resolve(self, cgroup, session=SESSION):
         self.cgroup.write_text(cgroup)
-        env = {key: value for key, value in os.environ.items() if key != "STARLING_SESSION_ID"}
+        env = {key: value for key, value in os.environ.items() if key != "KZC_SESSION_ID"}
         if session is not None:
-            env["STARLING_SESSION_ID"] = session
+            env["KZC_SESSION_ID"] = session
         with patch.object(self.hook, "CGROUP_FILE", self.cgroup), \
              patch.object(self.hook, "CGROUP_ROOT", self.units), \
              patch.dict(os.environ, env, clear=True):
@@ -49,7 +49,7 @@ class SessionIdTests(unittest.TestCase):
         self.assertEqual(self.resolve(PANE), SESSION)
 
     def test_session_unit_cgroup_still_wins_over_the_variable(self):
-        self.assertEqual(self.resolve(f"0::{SLICE}/starling-s-unit.service\n"), "s-unit")
+        self.assertEqual(self.resolve(f"0::{SLICE}/kzc-s-unit.service\n"), "s-unit")
 
     def test_variable_inherited_outside_starling_is_ignored(self):
         self.assertIsNone(self.resolve(LOGIN))

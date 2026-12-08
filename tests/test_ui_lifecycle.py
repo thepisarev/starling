@@ -457,7 +457,7 @@ class UiLifecycleTests(unittest.IsolatedAsyncioTestCase):
                                 {"label": "No", "description": "Stop"}]}]}}),
         ):
             await self.bridge._handle_event(self.app, event_id, {
-                "hook_event_name": name, "_starling_id": "s-one", "session_id": "uuid-one",
+                "hook_event_name": name, "_kzc_id": "s-one", "session_id": "uuid-one",
                 **extra,
             }, titles={"s-one": "Scratch"})
         self.assertGreaterEqual(len(self.bot.sent), 2)
@@ -477,7 +477,7 @@ class UiLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def compact_event(self, name, trigger="manual"):
         await self.bridge._handle_event(self.app, name, {
-            "hook_event_name": name, "_starling_id": "s-one", "session_id": "uuid-one",
+            "hook_event_name": name, "_kzc_id": "s-one", "session_id": "uuid-one",
             "trigger": trigger,
         }, titles={"s-one": "Scratch"})
 

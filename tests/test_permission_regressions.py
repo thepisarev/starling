@@ -22,7 +22,7 @@ EVENT = "123e4567-e89b-42d3-a456-426614174101"
 
 
 def load_hook():
-    loader = importlib.machinery.SourceFileLoader("permission_regression_hook", str(bridge_script("libexec/starling-hook")))
+    loader = importlib.machinery.SourceFileLoader("permission_regression_hook", str(bridge_script("libexec/kzc-hook")))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
@@ -63,7 +63,7 @@ class PermissionRegressionTests(unittest.TestCase):
 
     def test_timeout_configuration_is_shared_and_capped(self):
         for value, expected in (("1", 1), ("12", 12), ("600", 300), ("-1", 1), ("broken", 300)):
-            with patch.dict(os.environ, {"STARLING_PERMISSION_TIMEOUT": value}):
+            with patch.dict(os.environ, {"KZC_PERMISSION_TIMEOUT": value}):
                 self.assertEqual(events.permission_timeout(), expected)
                 self.assertEqual(self.hook.permission_timeout(), expected)
                 self.assertEqual(events.permission_deadline({"_created_at": 100}), 100 + expected)
@@ -71,7 +71,7 @@ class PermissionRegressionTests(unittest.TestCase):
 
     def wait(self, root, clock, sleep, payload=None, kind="PermissionDenied"):
         output = io.StringIO()
-        with patch.dict(os.environ, {"STARLING_PERMISSION_TIMEOUT": "1"}), \
+        with patch.dict(os.environ, {"KZC_PERMISSION_TIMEOUT": "1"}), \
              patch.object(self.hook.time, "monotonic", side_effect=lambda: clock[0]), \
              patch.object(self.hook.time, "sleep", side_effect=sleep), contextlib.redirect_stdout(output):
             self.hook.wait_for_decision(kind, EVENT, root, root / "approvals", payload or self.payload())
@@ -147,7 +147,7 @@ class PermissionRegressionTests(unittest.TestCase):
                 (root / "events").write_text("blocks event directory")
                 payload = dict(self.payload(), hook_event_name=kind, tool_name=tool)
                 output = io.StringIO()
-                with patch.dict(os.environ, {"STARLING_HOOK_TESTING": "1", "STARLING_TELEGRAM_DATA_DIR": str(root)}), \
+                with patch.dict(os.environ, {"KZC_HOOK_TESTING": "1", "KZC_TELEGRAM_DATA_DIR": str(root)}), \
                      patch.object(self.hook.sys, "stdin", io.StringIO(json.dumps(payload))), \
                      patch.object(self.hook, "wait_for_decision") as wait, contextlib.redirect_stdout(output):
                     self.assertEqual(self.hook.main(), 0)

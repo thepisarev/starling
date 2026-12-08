@@ -7,8 +7,8 @@ def bridge_script(relative: str) -> Path:
     location = Path(relative)
     if (root / location.parent).is_dir():
         return root / location
-    if location.name == "starling":
+    if location.name == "kzc":
         return root.parents[1] / "shells" / location.name
-    if location.name in {"starling-telegram-send", "starling-session-run"}:
+    if location.name in {"starling-telegram-send", "kzc-session-run"}:
         return root.parent / location.name
     return root / location.name

@@ -28,10 +28,10 @@ class FinalRoundDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_startup_lock_deferral_is_migrated_before_dispatch_without_restart(self):
         old_id = self.freeze_legacy_file()
-        root = Path(self.temp.name) / 'starling'
+        root = Path(self.temp.name) / 'kzc'
         sessions = root / 'sessions'
         sessions.mkdir(parents=True)
-        with patch.dict('os.environ', {'STARLING_STATE_DIR': str(root)}):
+        with patch.dict('os.environ', {'KZC_STATE_DIR': str(root)}):
             with (sessions / '.send-s-one.lock').open('w') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 self.bridge.state.close()
@@ -48,12 +48,12 @@ class FinalRoundDeliveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_started_receipt_keeps_frozen_bytes_on_dispatch(self):
         old_id = self.freeze_legacy_file()
-        root = Path(self.temp.name) / 'starling'
+        root = Path(self.temp.name) / 'kzc'
         receipt = root / 'sessions' / 'deliveries' / 's-one' / (old_id + '.json')
         receipt.parent.mkdir(parents=True)
         receipt.write_text(json.dumps({'phase': 'pasting', 'accepted': False}))
         before = receipt.read_bytes()
-        with patch.dict('os.environ', {'STARLING_STATE_DIR': str(root)}):
+        with patch.dict('os.environ', {'KZC_STATE_DIR': str(root)}):
             self.bridge.state.close()
             self.bridge = Bridge(self.config)
             self.bridge.starling = self.starling

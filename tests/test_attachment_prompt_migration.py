@@ -14,7 +14,7 @@ class AttachmentPromptMigrationTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.starling_root = self.root / "starling"
+        self.starling_root = self.root / "kzc"
         self.state = StateStore(self.root / "state.sqlite3")
         self.addCleanup(self.state.close)
 
@@ -136,7 +136,7 @@ class AttachmentPromptMigrationTests(unittest.TestCase):
             groq_model="test", max_voice_seconds=1200, max_voice_bytes=1024,
             poll_seconds=1, claude_projects_dir=self.root / "projects", status_dir=self.root / "status")
         self.state.close()
-        with patch.dict("os.environ", {"STARLING_STATE_DIR": str(self.starling_root)}):
+        with patch.dict("os.environ", {"KZC_STATE_DIR": str(self.starling_root)}):
             bridge = Bridge(config)
             self.state = bridge.state
             self.assert_unchanged(old)
