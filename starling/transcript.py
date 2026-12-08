@@ -214,7 +214,7 @@ def transcript_recovery_window(path: Path, cutoff: float, now: float, end: int) 
                 row_start = row_end - len(line) - 1
                 row_end = row_start
                 try:
-                    event = json.loads(line)
+                    event = visible_narration(json.loads(line))
                     stamp = _record_time(event) if isinstance(event, dict) else 0.0
                 except (ValueError, UnicodeDecodeError):
                     stamp = 0.0
@@ -361,6 +361,28 @@ def _record_time(event: dict) -> float:
         return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
     except (ValueError, OverflowError, OSError):
         return float("nan")
+
+
+def visible_narration(event: object) -> object:
+    """Show the narration Claude Code shows in the terminal.
+
+    08.12: text written between tool calls is stored as a thinking block of an
+    entry with thinkingDisplay "updates" (the terminal shows it as "· summary").
+    The bridge read only text blocks, so these lines never reached Telegram.
+    Other thinking stays private.
+    """
+    if (not isinstance(event, dict) or event.get("type") != "assistant"
+            or event.get("thinkingDisplay") != "updates"):
+        return event
+    message = event.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list):
+        return event
+    for index, block in enumerate(content):
+        if (isinstance(block, dict) and block.get("type") == "thinking"
+                and str(block.get("thinking") or "").strip()):
+            content[index] = {"type": "text", "text": str(block["thinking"]).strip()}
+    return event
 
 
 def sendable_event(event: dict) -> bool:
@@ -565,7 +587,7 @@ def read_assistant_records(
                 break
             line_end = stream.tell()
             try:
-                event = json.loads(line)
+                event = visible_narration(json.loads(line))
             except (UnicodeDecodeError, json.JSONDecodeError):
                 if streaming or line_start >= offset:
                     committed = line_end
@@ -785,7 +807,7 @@ def read_assistant_text(path: Path, offset: int) -> TranscriptRead:
                 break
             committed = stream.tell()
             try:
-                event = json.loads(line)
+                event = visible_narration(json.loads(line))
             except (UnicodeDecodeError, json.JSONDecodeError):
                 continue
             if event.get("type") != "assistant" or event.get("isSidechain") is True:

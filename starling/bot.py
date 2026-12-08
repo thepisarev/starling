@@ -531,8 +531,35 @@ class Bridge:
         self.registry_signature = signature
         self.registry_polled_at = time.monotonic()
         self.registry_snapshot = sessions
+        await self._forget_confirmed_stops(sessions)
         self._set_live_owners(sessions, fresh_poll=True)
         return sessions  # Preserve ambiguous active claims for every watcher phase.
+
+    async def _forget_confirmed_stops(self, sessions: list[dict[str, Any]]) -> None:
+        """A session starling reports stopped is not a suspicious registry shrink.
+
+        08.12: the shrink guard waited for two identical polls. With sessions
+        starting and stopping between polls it stayed suspended for hours and
+        took typing, drafts and background delivery with it.
+        """
+        listed = {str(row.get("id")) for row in sessions if row.get("id") and row.get("active") is not False}
+        missing = self.confirmed_owner_ids - listed
+        if not missing or len(missing) > 20:
+            return
+        gone = set()
+        for sid in missing:
+            try:
+                info = await self.starling.inspect(sid)
+            except StarlingError as exc:
+                if "not found" in str(exc).lower():
+                    gone.add(sid)
+                continue
+            except (OSError, ValueError, AttributeError):
+                continue
+            if info.get("active") is False:
+                gone.add(sid)
+        if gone:
+            self.confirmed_owner_ids = self.confirmed_owner_ids - gone
 
     async def _eligible_session(self, session_id: str, transcript: str | None = None) -> bool:
         if self.live_owners is None:
@@ -697,8 +724,12 @@ class Bridge:
         if row and row["status"] == "deleted":
             # The owner deleted the topic: keep this run of the session in General.
             return False
+        # A session the owner opened in a terminal window is one they work in,
+        # even if they never write to it from Telegram (08.12: "parser" in
+        # matrixbox had no topic). Timer and service sessions are never attached.
         return (session_id == self.state.active_session()
-                or self.state.get_setting(f"topic_wanted:{session_id}") == "1")
+                or self.state.get_setting(f"topic_wanted:{session_id}") == "1"
+                or (self.starling_state_root / "attach-owner" / session_id).exists())
 
     def _resume_payload(self, session_id: str, info: dict[str, Any]) -> dict[str, str] | None:
         claude = info.get("claude") or {}

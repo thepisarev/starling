@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .i18n import tr
+from .transcript import visible_narration
 
 UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
@@ -86,7 +87,7 @@ def _first_user_text(path: Path) -> str:
                 if not line:
                     break
                 try:
-                    event = json.loads(line)
+                    event = visible_narration(json.loads(line))
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     continue
                 if event.get("type") != "user":
@@ -132,7 +133,7 @@ def conversation_page(
                 if len(line) > 2 * 1024 * 1024:
                     continue
                 try:
-                    event = json.loads(line)
+                    event = visible_narration(json.loads(line))
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     continue
                 text = _event_text(event, full=full)
@@ -156,7 +157,7 @@ def conversation_page(
                 if len(line) > 2 * 1024 * 1024:
                     continue
                 try:
-                    event = json.loads(line)
+                    event = visible_narration(json.loads(line))
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     continue
                 text = _event_text(event, full=full)

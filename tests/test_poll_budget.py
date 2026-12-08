@@ -185,6 +185,26 @@ class PollBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.bridge.registry_suspended)
         self.assertEqual(self.bridge.starling.list_sessions.await_count, 3)
 
+    async def test_shrink_confirmed_by_starling_does_not_suspend(self):
+        # 08.12: sessions starting and stopping between polls kept the guard
+        # suspended for hours, taking typing and drafts with it.
+        await self.bridge._poll_live_owners()
+        self.bridge.starling.list_sessions.return_value = []
+        self.bridge.starling.inspect.return_value = {'id': 's-one', 'active': False}
+        await self.bridge._poll_live_owners(hook_events=True)
+        self.assertFalse(self.bridge.registry_suspended)
+        self.bridge.starling.inspect.side_effect = StarlingError('Session not found: s-gone')
+        self.bridge.confirmed_owner_ids = {'s-gone'}
+        await self.bridge._poll_live_owners(hook_events=True)
+        self.assertFalse(self.bridge.registry_suspended)
+
+    async def test_shrink_starling_cannot_confirm_still_suspends(self):
+        await self.bridge._poll_live_owners()
+        self.bridge.starling.list_sessions.return_value = []
+        self.bridge.starling.inspect.side_effect = StarlingError('timeout')
+        await self.bridge._poll_live_owners(hook_events=True)
+        self.assertTrue(self.bridge.registry_suspended)
+
     async def test_cached_snapshot_preserves_ambiguous_claims(self):
         other = {**self.info, 'id': 's-two'}
         rows = [self.info, other]

@@ -1,5 +1,6 @@
 """Track current Claude turns and send optional, ephemeral Telegram drafts."""
 import asyncio
+import logging
 import hashlib
 import json
 import math
@@ -21,8 +22,13 @@ from .starling import claude_is_free
 from .outbound import ActivityFrameSkipped
 from .work_events import BACKGROUND_TOOLS, TASK, TASK_TOOLS, TOOL, describe_step, format_step, read_events
 
+log = logging.getLogger(__name__)
+
 PULSE = "·✢✷✶✻✽"  # 07.12: ✳ (U+2733) turns into a green emoji on iPhone
-PULSE_PLACEHOLDER = "✻"  # shown only where the animated custom emoji cannot be
+# 08.12: a custom emoji entity must cover the emoji its sticker is bound to.
+# Over "✻" (not an emoji) Telegram refused every draft with ENTITY_TEXT_INVALID.
+PULSE_PLACEHOLDER = "✳️"
+PULSE_PLACEHOLDER_UNITS = len(PULSE_PLACEHOLDER.encode("utf-16-le")) // 2
 STATUS_LIMIT = 60
 ACTION_DELAY = 5
 
@@ -239,6 +245,7 @@ class WorkActivity:
         self.last_cleanup = -math.inf
         self.last_sent = -math.inf
         self.owner_at: dict[str, int] = {}
+        self.emoji_refused = False
         self.bot_at: dict[str, dict[int | None, int]] = {}
         self.general_owner_at = 0
 
@@ -424,7 +431,7 @@ class WorkActivity:
                 return sid
 
     async def show(self, bot, sid, turn, now):
-        if turn.disabled or now - turn.started < 5 or sid not in self.bot_at:
+        if turn.disabled or now - turn.started < 5:
             return
         bridge = self.bridge
         chat = bridge.config.allowed_user_id
@@ -432,13 +439,10 @@ class WorkActivity:
 
         def current():
             owner = ((bridge.live_owners or {}).get(sid, {}).get("claude") or {})
-            owner_at = self.owner_at.get(sid, 0)
-            if thread is None:
-                # General is shared by sessions without a topic.
-                owner_at = max(owner_at, self.general_owner_at)
-            # A General receipt cannot anchor a draft in a session topic.
-            return (self.bot_at[sid].get(thread, 0) > owner_at
-                    and bridge._activity_thread(chat, sid) == thread
+            # 08.12: no "a bot message must follow the owner's" anchor. It was
+            # meant to stop a layout jump but hid the draft in the common case:
+            # the owner writes, Claude works, nothing is posted until the end.
+            return (bridge._activity_thread(chat, sid) == thread
                     and self.turns.get(sid) is turn and owner.get("status") == "busy"
                     and owner.get("sessionId") == turn.generation and bridge.registry_available
                     and not bridge.registry_suspended and not bridge.muted()
@@ -454,7 +458,7 @@ class WorkActivity:
         agent_count = len(self.session_agents(sid, turn.generation, turn))
         agent_count += len(self.tasks.get((sid, turn.generation), ()))
         body = turn.render(now, agent_count)
-        emoji = getattr(bridge.config, "pulse_emoji_id", None)
+        emoji = None if self.emoji_refused else getattr(bridge.config, "pulse_emoji_id", None)
         if emoji and body != turn.text and body[:1] in PULSE:
             # 08.12: the owner's animated Claude spinner replaces the static
             # frame; a fixed placeholder keeps the pulse from forcing updates.
@@ -472,7 +476,8 @@ class WorkActivity:
             data["entities"] = [MessageEntity(MessageEntity.BLOCKQUOTE, 0, length),
                                 MessageEntity(MessageEntity.ITALIC, 0, length)]
             if emoji and body.startswith(PULSE_PLACEHOLDER):
-                data["entities"].append(MessageEntity(MessageEntity.CUSTOM_EMOJI, 0, 1, custom_emoji_id=emoji))
+                data["entities"].append(MessageEntity(MessageEntity.CUSTOM_EMOJI, 0, PULSE_PLACEHOLDER_UNITS,
+                                                      custom_emoji_id=emoji))
 
         async def send():
             method = getattr(bot, "send_message_draft", None)
@@ -487,8 +492,19 @@ class WorkActivity:
                     endpoint="sendMessageDraft", data={"chat_id": chat}, guard=current)
         except ActivityFrameSkipped:
             return
-        except Exception:
+        except BadRequest as exc:
+            if emoji and not self.emoji_refused:
+                # The animated star is decoration: without Premium on the bot
+                # owner's account Telegram refuses it. Keep the status line.
+                self.emoji_refused = True
+                log.warning("Animated status star refused, using the plain one: %s", exc)
+                return
             turn.disabled = True
+            log.warning("Status line refused for this turn: %s", exc)
+            return
+        except Exception as exc:
+            turn.disabled = True
+            log.warning("Status line stopped for this turn: %s", type(exc).__name__)
             return
         if result is not None:
             self.last_sent = turn.sent_at = monotonic()

@@ -114,6 +114,12 @@ class AutoSwitchRecipientTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(bridge._topic_wanted("s-timer", None))
         self.assertFalse(bridge._topic_wanted("s-timer", {"status": "deleted"}))
         self.assertTrue(bridge._topic_wanted("s-old", None))  # the selected recipient
+        # Opened in a terminal window: the owner works there.
+        bridge.starling_state_root = self.root / "starling-state"
+        (bridge.starling_state_root / "attach-owner").mkdir(parents=True)
+        self.assertFalse(bridge._topic_wanted("s-terminal", None))
+        (bridge.starling_state_root / "attach-owner" / "s-terminal").write_text("window-1\n")
+        self.assertTrue(bridge._topic_wanted("s-terminal", None))
 
     async def test_moves_to_the_session_the_owner_wrote_to_last(self):
         now = time.time()

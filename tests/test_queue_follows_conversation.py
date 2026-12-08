@@ -136,11 +136,11 @@ class QueueFollowsConversationTests(unittest.IsolatedAsyncioTestCase):
         self.restart_as("s-new")
         self.bridge.starling.fast = Mock(adopt_late=adopt_late)
         await self.drain()
-        # The first poll after the resume is held: nothing is marked unavailable.
-        self.assertEqual(self.items()[1]["status"], "pending")
-        self.assertIsNone(self.items()[1]["last_error"])
-        await self.drain()
-        self.assertIn("s-one", looked)
+        # 08.12: starling confirms s-one stopped, so the first poll is not held.
+        # The uncertain paste is still looked up where it went before the
+        # next message goes on, and nothing is pasted twice.
+        self.assertEqual(looked, ["s-one"])
+        self.assertEqual([call[0] for call in self.starling.calls], ["s-one", "s-new"])
         rows = self.items()
         self.assertEqual(rows[0]["status"], "delivered")
         self.assertEqual(rows[1]["status"], "delivered")

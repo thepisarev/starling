@@ -58,7 +58,7 @@ class TopicIntakeTests(TopicIntakeFixture):
         self.bridge.work_cards.turns["s-b"] = turn
         return turn
 
-    async def test_text_voice_file_and_command_persist_topic_recipient_and_suppress_drafts(self):
+    async def test_text_voice_file_and_command_persist_topic_recipient_and_keep_drafts(self):
         turn = self.prepare_topic_drafts()
         self.bridge._pending_text_questions = lambda: [{"session_id": "s-a"}]
         self.ctx.args = ["high"]
@@ -72,6 +72,7 @@ class TopicIntakeTests(TopicIntakeFixture):
             for handler, update in inputs:
                 with self.subTest(handler=handler.__name__):
                     self.bot.send_message_draft.reset_mock()
+                    clock.return_value += 2  # past the draft pacing interval
                     await self.bridge._session_send(self.bot, "s-b", self.bot.send_message,
                                                     chat_id=1, text="Ответ")
                     turn.text = f"Черновик {update.update_id}"
@@ -85,7 +86,8 @@ class TopicIntakeTests(TopicIntakeFixture):
                     clock.return_value += 2
                     turn.text += " продолжение"
                     await self.bridge.work_cards.show(self.bot, "s-b", turn, 12)
-                    self.bot.send_message_draft.assert_awaited_once()
+                    # 08.12: the owner's input no longer hides the status line.
+                    self.assertEqual(self.bot.send_message_draft.await_count, 2)
         self.assertEqual(self.bridge.state.active_session(), "s-a")
 
     async def test_routing_receipt_from_general_stays_in_general(self):
@@ -108,8 +110,6 @@ class TopicIntakeTests(TopicIntakeFixture):
         await self.bridge._sync_delivery_signals(self.bot)
         self.bot.edit_message_text.assert_awaited_once_with(chat_id=1, message_id=90, text="→ Two")
         self.bot.send_message.assert_awaited_once()
-        await self.bridge.work_cards.show(self.bot, "s-b", turn, 10)
-        self.bot.send_message_draft.assert_not_awaited()
 
         await self.bridge._session_send(self.bot, "s-b", self.bot.send_message, chat_id=1, text="Ответ")
         await self.bridge.work_cards.show(self.bot, "s-b", turn, 10)

@@ -72,6 +72,22 @@ class TranscriptTests(unittest.TestCase):
             )
             self.assertEqual(read_assistant_text(path, 0).text, "Visible")
 
+    def test_narration_between_tool_calls_is_delivered_but_thinking_is_not(self) -> None:
+        # 08.12: Claude Code stores text written between tool calls as a
+        # thinking block of an entry with thinkingDisplay "updates".
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "session.jsonl"
+            rows = [
+                {"type": "assistant", "thinkingDisplay": "updates", "message": {"content": [
+                    {"type": "thinking", "thinking": "Narration the owner sees", "signature": "x"}]}},
+                {"type": "assistant", "message": {"content": [
+                    {"type": "thinking", "thinking": "Private reasoning", "signature": "y"}]}},
+                {"type": "assistant", "thinkingDisplay": "updates", "message": {"content": [
+                    {"type": "thinking", "thinking": "", "signature": "z"}]}},
+            ]
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            self.assertEqual(read_assistant_text(path, 0).text, "Narration the owner sees")
+
     def test_does_not_commit_partial_last_record(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "session.jsonl"

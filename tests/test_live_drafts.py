@@ -55,100 +55,44 @@ class LiveDraftTests(ActivityFixture, unittest.IsolatedAsyncioTestCase):
     def assert_draft(self, expected):
         self.assertEqual(self.send.await_args.kwargs["text"].encode("utf-8"), expected.encode("utf-8"))
 
-    async def test_owner_message_suppresses_frames_until_session_reply(self):
+    async def test_draft_shows_right_after_the_owner_message_and_after_restart(self):
+        # 08.12: the owner writes, Claude works and posts nothing until the end.
+        # The status line must show anyway, also after a bridge restart.
         await self.owner_text(10)
         self.frame("first")
         await self.tick(5)
-        self.send.assert_not_awaited()
-        turn = self.bridge.work_cards.turns["one"]
-
-        await self.bot_message("two")
-        await self.tick(2)
-        self.send.assert_not_awaited()
-        await self.bot_message()
-        await self.tick()
         self.assert_draft("first")
-        draft_id = self.send.await_args.kwargs["draft_id"]
-
-        await self.owner_text(11)
-        self.frame(" update", index=1)
-        await self.tick(2)
-        self.send.assert_awaited_once()
-        self.assertIs(self.bridge.work_cards.turns["one"], turn)
-        await self.bot_message()
-        await self.tick()
-        self.assertEqual(self.send.await_count, 2)
-        self.assert_draft("first update")
-        self.assertEqual(self.send.await_args.kwargs["draft_id"], draft_id)
-
-    async def test_draft_typing_edit_reaction_and_failed_send_do_not_anchor(self):
-        async def owner_writes_during_draft(**kwargs):
-            await self.owner_text(10)
-            return True
-
-        self.send.side_effect = owner_writes_during_draft
-        self.frame("first")
-        await self.tick(5)
-        self.send.assert_awaited_once()
-        self.send.side_effect = None
-
-        self.bot.send_chat_action = AsyncMock(return_value=True)
-        await self.bridge._send_typing_status(SimpleNamespace(bot=self.bot), [self.info])
-        self.bot.send_chat_action.assert_awaited_once()
-        self.bot.edit_message_text.return_value = SimpleNamespace(message_id=123)
-        await self.bridge._retire_delivery_notice(self.bot, self.config.allowed_user_id, 123)
-        self.bot.edit_message_text.assert_awaited_once()
-        self.bot.set_message_reaction = AsyncMock(return_value=True)
-        await self.bridge._set_delivery_reaction(self.bot, self.config.allowed_user_id, 10, "👌")
-        self.bot.set_message_reaction.assert_awaited_once()
-        self.bot.send_message.side_effect = TimedOut()
-        with self.assertRaises(TimedOut):
-            await self.bot_message()
-
-        self.frame(" update", index=1)
-        await self.tick(2)
-        self.send.assert_awaited_once()
-
-    async def test_restart_requires_a_new_bot_message(self):
-        await self.bot_message()
         self.bridge = self.make_bridge()
-        self.frame("after restart")
+        self.frame("after restart", message="m2")
         await self.tick(5)
-        self.send.assert_not_awaited()
-        await self.bot_message()
-        await self.tick()
-        self.assert_draft("after restart")
-
-    async def test_general_command_blocks_draft_before_routing_or_reply(self):
-        self.frame("working")
-        user_id = self.config.allowed_user_id
-        message = SimpleNamespace(text="/v on")
-        update = SimpleNamespace(effective_chat=SimpleNamespace(id=user_id, type="private"),
-                                 effective_user=SimpleNamespace(id=user_id),
-                                 effective_message=message, message=message, update_id=10)
-        with patch.object(self.bridge, "_refresh_live_owners", AsyncMock()):
-            await self.bridge.guard(update, SimpleNamespace(bot=self.bot))
-            await self.bridge.registry_refresh_task
-        await self.tick(5)
-        self.send.assert_not_awaited()
-
-        await self.bot_message()
-        await self.tick()
-        self.assert_draft("working")
+        self.assertIn("after restart", self.send.await_args.kwargs["text"])
 
     async def test_animated_pulse_emoji_replaces_the_frame_and_does_not_force_updates(self):
         object.__setattr__(self.config, "pulse_emoji_id", "5242640383774601803")  # frozen dataclass
         self.emit("PreToolUse", tool_name="Read", target="RAW TARGET")
         await self.tick(5)
         status = self.send.await_args.kwargs
-        self.assert_draft("✻ ◇ Read")
+        # 08.12: the entity covers the emoji its sticker is bound to; over "✻"
+        # Telegram refused every draft with ENTITY_TEXT_INVALID.
+        self.assert_draft("✳️ ◇ Read")
         emoji = [e for e in status["entities"] if e.type == "custom_emoji"]
-        self.assertEqual([(e.offset, e.length, e.custom_emoji_id) for e in emoji], [(0, 1, "5242640383774601803")])
+        self.assertEqual([(e.offset, e.length, e.custom_emoji_id) for e in emoji], [(0, 2, "5242640383774601803")])
         sent = self.send.await_count
         # A new event that only advances the pulse frame leaves the text unchanged.
         self.emit("PostToolUse", tool_name="Read", target="RAW TARGET")
         await self.tick(2)
         self.assertEqual(self.send.await_count, sent)
+
+    async def test_refused_animated_star_falls_back_to_the_plain_status(self):
+        from telegram.error import BadRequest
+        object.__setattr__(self.config, "pulse_emoji_id", "5242640383774601803")  # frozen dataclass
+        self.send.side_effect = [BadRequest("ENTITY_TEXT_INVALID"), None]
+        self.emit("PreToolUse", tool_name="Read", target="RAW TARGET")
+        await self.tick(5)
+        await self.tick(2)
+        status = self.send.await_args.kwargs
+        self.assertFalse(any(e.type == "custom_emoji" for e in status["entities"]))
+        self.assertEqual(self.send.await_count, 2)
 
     async def test_one_draft_across_tool_and_text_blocks_without_card_or_summary(self):
         self.emit("PreToolUse", tool_name="Read", target="RAW TARGET")
