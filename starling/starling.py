@@ -16,6 +16,15 @@ from . import fast_send
 from .i18n import tr
 
 
+# Claude Code reports "shell" when its turn is over but background tasks still
+# run; the prompt accepts input exactly as when "idle".
+CLAUDE_FREE_STATUSES = frozenset({"idle", "shell"})
+
+
+def claude_is_free(claude: Any, *, default: str = "") -> bool:
+    return str((claude or {}).get("status") or default) in CLAUDE_FREE_STATUSES
+
+
 class StarlingError(RuntimeError):
     pass
 

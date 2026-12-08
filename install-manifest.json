@@ -24,6 +24,10 @@
     "install": ".config/systemd/user/starling.slice"
   },
   {
+    "source": "libexec/starling-display-hook",
+    "install": ".local/libexec/starling-display-hook"
+  },
+  {
     "source": "libexec/starling-hook",
     "install": ".local/libexec/starling-hook"
   },
@@ -92,6 +96,26 @@
     "install": ".local/share/starling-telegram/app/starling/context_status.py"
   },
   {
+    "source": "starling/drafts.py",
+    "install": ".local/share/starling-telegram/app/starling/drafts.py"
+  },
+  {
+    "source": "starling/work_cards.py",
+    "install": ".local/share/starling-telegram/app/starling/work_cards.py"
+  },
+  {
+    "source": "starling/work_events.py",
+    "install": ".local/share/starling-telegram/app/starling/work_events.py"
+  },
+  {
+    "source": "starling/display.py",
+    "install": ".local/share/starling-telegram/app/starling/display.py"
+  },
+  {
+    "source": "starling/display_monitor.py",
+    "install": ".local/share/starling-telegram/app/starling/display_monitor.py"
+  },
+  {
     "source": "starling/events.py",
     "install": ".local/share/starling-telegram/app/starling/events.py"
   },
@@ -106,6 +130,10 @@
   {
     "source": "starling/state.py",
     "install": ".local/share/starling-telegram/app/starling/state.py"
+  },
+  {
+    "source": "starling/topics.py",
+    "install": ".local/share/starling-telegram/app/starling/topics.py"
   },
   {
     "source": "starling/transcript.py",

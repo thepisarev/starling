@@ -18,10 +18,35 @@
             "type": "command",
             "command": "@HOOK@",
             "timeout": 10
-          }
+          },
+          {"type": "command", "command": "python3", "args": ["-S", "-I", "@DISPLAY_HOOK@", "--work"], "async": true, "timeout": 10}
         ]
       }
     ],
+    "MessageDisplay": [{"hooks": [
+      {"type": "command", "command": "python3", "args": ["-S", "-I", "@DISPLAY_HOOK@"], "timeout": 10}
+    ]}],
+    "PostToolUse": [{"hooks": [
+      {"type": "command", "command": "python3", "args": ["-S", "-I", "@DISPLAY_HOOK@", "--work"], "async": true, "timeout": 10}
+    ]}],
+    "PostToolUseFailure": [{"hooks": [
+      {"type": "command", "command": "python3", "args": ["-S", "-I", "@DISPLAY_HOOK@", "--work"], "async": true, "timeout": 10}
+    ]}],
+    "PostToolBatch": [{"hooks": [
+      {"type": "command", "command": "python3", "args": ["-S", "-I", "@DISPLAY_HOOK@", "--work"], "async": true, "timeout": 10}
+    ]}],
+    "SubagentStart": [{"hooks": [
+      {"type": "command", "command": "python3", "args": ["-S", "-I", "@DISPLAY_HOOK@", "--work"], "async": true, "timeout": 10}
+    ]}],
+    "SubagentStop": [{"hooks": [
+      {"type": "command", "command": "python3", "args": ["-S", "-I", "@DISPLAY_HOOK@", "--work"], "async": true, "timeout": 10}
+    ]}],
+    "TaskCreated": [{"hooks": [
+      {"type": "command", "command": "python3", "args": ["-S", "-I", "@DISPLAY_HOOK@", "--work"], "async": true, "timeout": 10}
+    ]}],
+    "TaskCompleted": [{"hooks": [
+      {"type": "command", "command": "python3", "args": ["-S", "-I", "@DISPLAY_HOOK@", "--work"], "async": true, "timeout": 10}
+    ]}],
     "Stop": [
       {
         "hooks": [
@@ -109,7 +134,8 @@
             "type": "command",
             "command": "@HOOK@",
             "timeout": 330
-          }
+          },
+          {"type": "command", "command": "python3", "args": ["-S", "-I", "@DISPLAY_HOOK@", "--work"], "async": true, "timeout": 10}
         ]
       }
     ],

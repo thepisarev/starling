@@ -71,6 +71,50 @@ class LostMessageTests(unittest.IsolatedAsyncioTestCase):
         self.now = 106
         self.assertEqual(self.ledger().pending(), [])
 
+    async def test_topic_creation_receipt_accounts_for_service_message(self):
+        self.observe(100)
+        ledger = self.ledger()
+        data = {"chat_id": 1, "name": "work"}
+        attempt = ledger.begin_send("createForumTopic", data)
+        ledger.finish_send(attempt, endpoint="createForumTopic", data=data, result={"message_thread_id": 101})
+        self.observe(102)
+        self.assertEqual(self.ids(), [100, 101, 102])
+        self.assertEqual(ledger.pending(now=110), [])
+        self.assertEqual(ledger.attempts, {})
+
+    async def test_topic_lifecycle_boolean_leaves_one_possible_service_message(self):
+        self.observe(100)
+        ledger = self.ledger()
+        data = {"chat_id": 1, "message_thread_id": 5}
+        attempt = ledger.begin_send("closeForumTopic", data)
+        ledger.finish_send(attempt, endpoint="closeForumTopic", data=data, result=True)
+        self.observe(102)
+        self.assertEqual(ledger.pending(now=110), [])
+
+    async def test_observed_lifecycle_service_does_not_mask_another_missing_message(self):
+        self.observe(100)
+        ledger = self.ledger()
+        data = {"chat_id": 1, "message_thread_id": 5}
+        attempt = ledger.begin_send("editForumTopic", data)
+        ledger.finish_send(attempt, endpoint="editForumTopic", data=data, result=True)
+        message = self.message(101)
+        message.update(forum_topic_edited={}, message_thread_id=5)
+        message["from"].update(is_bot=True, id=555)
+        ledger.observe_update({"message": message})
+        self.assertEqual(ledger.attempts, {})
+        self.observe(103)
+        self.assertEqual(ledger.pending(now=110)[0].first_id, 102)
+
+    async def test_owner_topic_service_is_observed_without_anchoring_a_missing_prompt(self):
+        self.observe(100)
+        message = self.message(102)
+        message.update(forum_topic_closed={}, message_thread_id=11)
+        self.ledger().observe_update({"message": message})
+        self.assertIn(102, self.ids())
+        self.assertEqual(self.ledger().pending(now=110), [])
+        self.observe(103)
+        self.assertEqual(self.ledger().pending(now=110)[0].first_id, 101)
+
     async def test_restart_floor_suppresses_old_holes(self):
         self.observe(100)
         self.observe(105)

@@ -146,7 +146,7 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
             status_dir=root / "status",
         )
 
-    async def test_stale_selection_preserves_recipient_until_explicit_choice(self) -> None:
+    async def test_confirmed_stopped_selection_moves_to_the_recent_live_session(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             bridge = Bridge(self.config(Path(directory)))
             bridge.state.set_active_session("s-older")
@@ -159,8 +159,8 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
                 ]
             )
 
-            self.assertEqual(await bridge._live_target(), "s-dead")
-            self.assertEqual(bridge.state.active_session(), "s-dead")
+            self.assertEqual(await bridge._live_target(), "s-older")
+            self.assertEqual(bridge.state.active_session(), "s-older")
             bridge.state.close()
 
     async def test_live_target_reuses_fresh_watcher_cache(self) -> None:

@@ -18,13 +18,21 @@ SERVICE = "starling-telegram.service"
 DATA = ".local/share/starling-telegram"
 
 
+def hook_command(home: Path, hook: dict) -> str:
+    path = str(home / ".local/libexec/starling-hook")
+    # Hooks with args use exec form; shell quoting would become literal bytes.
+    return path if "args" in hook else shlex.quote(path)
+
+
 def hook_paths(template: bytes, home: Path) -> bytes:
     settings = json.loads(template)
     for groups in settings["hooks"].values():
         for group in groups:
             for hook in group["hooks"]:
+                if hook.get("args", [])[:3] == ["-S", "-I", "@DISPLAY_HOOK@"]:
+                    hook["args"][2] = str(home / ".local/libexec/starling-display-hook")
                 if hook["command"] == "@HOOK@":
-                    hook["command"] = shlex.quote(str(home / ".local/libexec/starling-hook"))
+                    hook["command"] = hook_command(home, hook)
     return (json.dumps(settings, indent=2, ensure_ascii=False) + "\n").encode()
 
 
@@ -35,13 +43,47 @@ def merged_settings(path: Path, content: bytes) -> bytes:
     current = json.loads(original)
     hooks = current.setdefault("hooks", {})
     changed = False
-    for event, wanted in json.loads(content)["hooks"].items():
+    wanted_hooks = json.loads(content)["hooks"]
+    # Remove obsolete bridge observers while preserving other hooks in each group.
+    display_groups = wanted_hooks.get("MessageDisplay", [])
+    display_paths = {
+        hook["args"][2]
+        for group in display_groups for hook in group["hooks"]
+        if hook.get("command") == "python3" and hook.get("args", [])[:2] == ["-S", "-I"]
+        and len(hook["args"]) == 3
+    }
+    legacy_commands = {str(Path(path).with_name("starling-hook")) for path in display_paths}
+
+    def obsolete(event, hook):
+        if hook.get("type") != "command":
+            return False
+        command, args = hook.get("command"), hook.get("args")
+        if command in legacy_commands and args == ["--activity"]:
+            return True
+        return event == "Stop" and command == "python3" and any(
+            args == ["-S", "-I", path, "--work"] for path in display_paths
+        )
+
+    for event in ("Stop", "MessageDisplay", "PreToolUse", "PostToolUse", "PostToolUseFailure", "PostToolBatch",
+                  "SubagentStart", "SubagentStop", "TaskCreated", "TaskCompleted"):
+        for group in list(hooks.get(event, [])):
+            kept = [hook for hook in group.get("hooks", []) if not obsolete(event, hook)]
+            if len(kept) != len(group.get("hooks", [])):
+                changed = True
+                if kept:
+                    group["hooks"] = kept
+                else:
+                    hooks[event].remove(group)
+                    if not hooks[event]:
+                        del hooks[event]
+    for event, wanted in wanted_hooks.items():
         groups = hooks.setdefault(event, [])
         for group in wanted:
-            present = {hook.get("command") for existing in groups
+            present = [(hook.get("command"), hook.get("args")) for existing in groups
                        if existing.get("matcher") == group.get("matcher")
-                       for hook in existing.get("hooks", [])}
-            missing = [hook for hook in group["hooks"] if hook["command"] not in present]
+                       for hook in existing.get("hooks", [])]
+            missing = [hook for hook in group["hooks"]
+                       if (hook.get("command"), hook.get("args")) not in present]
             if missing:
                 groups.append({**group, "hooks": missing})
                 changed = True
@@ -96,7 +138,8 @@ def restore(home, backup, *, service=True):
 
 
 def install_files(home, changes):
-    for relative, content, mode in changes:
+    # Publish hook registrations once every referenced script is installed.
+    for relative, content, mode in sorted(changes, key=lambda change: change[0] == SETTINGS):
         path = home / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:

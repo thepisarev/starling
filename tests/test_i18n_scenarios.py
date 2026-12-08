@@ -123,6 +123,7 @@ class EnglishInterfaceTests(unittest.IsolatedAsyncioTestCase):
             commands = {entry.command: entry.description for entry in call.args[0]}
             self.assertIn("x", commands)
             self.assertIn("help", commands)
+            self.assertIn("settings", commands)
             for description in commands.values():
                 self.assert_english(description)
         self.assertTrue(menu.await_count)

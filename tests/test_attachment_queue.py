@@ -997,6 +997,25 @@ class AttachmentQueueTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Дослать сейчас", labels)
             self.assertIn("Очистить очередь", labels)
 
+    async def test_global_work_view_commands_and_legacy_override_migration(self):
+        update = self.update()
+        async def command(*args):
+            await self.bridge.work_view(update, SimpleNamespace(args=args))
+
+        self.assertFalse(self.bridge.state.work_view_enabled())
+        await command()
+        self.assertTrue(self.bridge.state.work_view_enabled())
+        await command("off")
+        self.assertFalse(self.bridge.state.work_view_enabled())
+        await command("on")
+        await command("all", "off")
+        self.assertEqual(self.bot.messages[-1].text, tr("bridge.work_view.usage"))
+        self.bridge.state.set_setting("work_view:s-one", "0")
+        restarted = Bridge(self.config)
+        self.addCleanup(restarted.state.close)
+        self.assertIsNone(restarted.state.get_setting("work_view:s-one"))
+        self.assertTrue(restarted.state.work_view_enabled())
+
     async def test_status_and_why_report_fifo_blocker_with_one_probe(self):
         self.bridge.state.enqueue_attachment_text("s-one", "first", now=1000)
         delivery = self.bridge.state.prepare_attachment_delivery("s-one", now=1001)

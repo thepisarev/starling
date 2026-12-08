@@ -1,12 +1,24 @@
 """A paste during /compact waits; a late hook row settles an uncertain send."""
 
 import asyncio
+import tempfile
 import time
+from pathlib import Path
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import test_attachment_queue as fixtures
 from starling.starling import StarlingError
+
+
+class FastClock:
+    """time.monotonic that runs 50x faster, so bounded waits end quickly."""
+
+    def __init__(self):
+        self.start = time.perf_counter()
+
+    def __call__(self):
+        return self.start + (time.perf_counter() - self.start) * 50
 
 
 class LateAckAndCompactionTests(unittest.IsolatedAsyncioTestCase):
@@ -128,6 +140,30 @@ class LateAckAndCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.queued_compact_left_unknown(sent_at=time.time())
         self.assertFalse(self.bridge._settle_compacted_controls("s-one", time.time() - 3600))
         self.assertEqual(self.items()[0]["status"], "uncertain")
+
+    async def audit_compact(self, tmp_path, *, sent_at, pre_compact_after=None):
+        transcript = Path(tmp_path) / "t.jsonl"
+        transcript.write_text("")
+        if pre_compact_after is not None:
+            async def pre_compact():
+                await asyncio.sleep(pre_compact_after)
+                self.bridge.state.set_setting("compact_started:s-one", str(time.time()))
+            asyncio.get_running_loop().create_task(pre_compact())
+        return await self.bridge._verify_submitted_control(
+            transcript, 0, "compact", "", "s-one", sent_at=sent_at)
+
+    async def test_pre_compact_after_the_send_proves_a_compact(self):
+        # 07.12: the record comes only after compaction; the owner got
+        # "outcome unknown" next to a live compaction card.
+        with tempfile.TemporaryDirectory() as tmp, patch("time.monotonic", FastClock()):
+            actual = await self.audit_compact(tmp, sent_at=time.time(), pre_compact_after=0.05)
+        self.assertEqual(actual, ("compact", ""))
+
+    async def test_an_older_pre_compact_proves_nothing(self):
+        self.bridge.state.set_setting("compact_started:s-one", str(time.time() - 600))
+        with tempfile.TemporaryDirectory() as tmp, patch("time.monotonic", FastClock()):
+            with self.assertRaises(StarlingError):
+                await self.audit_compact(tmp, sent_at=time.time())
 
     async def test_no_late_row_keeps_the_card(self):
         await self.text(1, "альбом")

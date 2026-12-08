@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from contextvars import ContextVar
 import math
 import logging
@@ -10,10 +11,19 @@ import time
 from datetime import timedelta
 from typing import Any, Awaitable, Callable, TypeVar
 
-from telegram.error import BadRequest, Forbidden, InvalidToken, RetryAfter
+from telegram.error import BadRequest, Forbidden, InvalidToken, RetryAfter, TelegramError
 from telegram.ext import BaseRateLimiter
 
 T = TypeVar("T")
+
+
+class ActivityFrameSkipped(TelegramError):
+    """No spare transport capacity for an optional card or draft."""
+
+
+def _retry_seconds(exc: RetryAfter) -> float:
+    delay = exc.retry_after
+    return delay.total_seconds() if isinstance(delay, timedelta) else float(delay)
 
 
 class OutboundLimiter(BaseRateLimiter[None]):
@@ -54,7 +64,10 @@ class OutboundLimiter(BaseRateLimiter[None]):
         self._clock = clock
         self._sleep = sleep
         self._lock = asyncio.Lock()
+        self._waiting = 0
         self._blocked_until = 0.0
+        self._activity_until = 0.0
+        self._activity = ContextVar("outbound_activity_slot", default=False)
         self._observe_result = observe_result
         self._ledger = message_ledger
         self._nested = ContextVar("outbound_reserved", default=False)
@@ -68,14 +81,39 @@ class OutboundLimiter(BaseRateLimiter[None]):
     async def call(self, callback: Callable[..., Awaitable[T]], *args: Any, **kwargs: Any) -> T:
         return await self._call(callback, args, kwargs)
 
+    def _refill(self) -> float:
+        now = self._clock()
+        if self._updated_at is not None:
+            self._tokens = min(self._capacity,
+                               self._tokens + (now - self._updated_at) / self._interval)
+        self._updated_at = now
+        return now
+
+    def activity_available(self) -> bool:
+        now = self._refill()
+        return (self._waiting == 0 and self._tokens >= 2
+                and now >= max(self._blocked_until, self._activity_until))
+
+    @contextmanager
+    def activity_slot(self, *, consume: bool = True):
+        """Skip optional calls when busy. Typing can use spare capacity without charging a reply."""
+        if not self.activity_available():
+            raise ActivityFrameSkipped("No spare outbound slot")
+        if consume:
+            self._tokens -= 1
+        token = self._activity.set(True)
+        try:
+            yield
+        except RetryAfter as exc:
+            self._activity_until = max(self._activity_until, self._clock() + _retry_seconds(exc))
+            raise
+        finally:
+            self._activity.reset(token)
+
     async def _reserve(self) -> None:
         async with self._lock:
             while True:
-                now = self._clock()
-                if self._updated_at is not None:
-                    self._tokens = min(self._capacity,
-                                       self._tokens + (now - self._updated_at) / self._interval)
-                self._updated_at = now
+                now = self._refill()
                 delay = max(self._blocked_until - now, (1 - self._tokens) * self._interval)
                 if delay <= 0:
                     self._tokens -= 1
@@ -89,21 +127,25 @@ class OutboundLimiter(BaseRateLimiter[None]):
         self, callback: Callable[..., Awaitable[T]], args: Any, kwargs: dict[str, Any],
         *, bypass_bucket: bool = False,
     ) -> T:
+        if self._activity.get():
+            return await callback(*args, **kwargs)
         if bypass_bucket:
             # Do not queue behind a reservation waiting for a token. A server
             # cooldown still applies, including 429s from exempt endpoints.
             while (delay := self._blocked_until - self._clock()) > 0:
                 await self._sleep(delay)
         else:
-            await self._reserve()
+            self._waiting += 1
+            try:
+                await self._reserve()
+            finally:
+                self._waiting -= 1
         try:
             return await callback(*args, **kwargs)
         except RetryAfter as exc:
-            delay = exc.retry_after
-            seconds = delay.total_seconds() if isinstance(delay, timedelta) else float(delay)
             # No await here: the event loop cannot interleave this update with
             # a reservation. Do not wait behind a sleeping reservation's lock.
-            self._blocked_until = max(self._blocked_until, self._clock() + max(0.0, seconds))
+            self._blocked_until = max(self._blocked_until, self._clock() + _retry_seconds(exc))
             raise
 
     async def process_request(

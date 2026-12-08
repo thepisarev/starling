@@ -13,6 +13,8 @@ import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .display import text_digest
+
 MAX_SEND_USER_FILES = 10
 logger = logging.getLogger(__name__)
 
@@ -48,6 +50,9 @@ class AssistantRecord:
     claude_session_id: str = ""
     prompt_end: int | None = None
     row_text_hash: str = ""
+    normalized_row_hash: str = ""
+    turn_id: str = ""
+    claude_version: str = ""
 
 
 @dataclass(frozen=True)
@@ -65,6 +70,8 @@ class AssistantRecordsRead:
     baseline_floor: float = 0.0
     baseline_uncertain: bool = False
     baseline_prefix_skipped: bool = False
+    # Latest tool-bearing turns for schema drift detection, independent of delivery.
+    tool_turns: tuple = ()
 
 
 class PendingTools:
@@ -376,7 +383,10 @@ def _is_user_prompt_line(line: bytes) -> bool:
         return False
     if not isinstance(event, dict) or event.get("type") != "user" or event.get("isSidechain") is True:
         return False
-    content = (event.get("message") or {}).get("content")
+    message = event.get("message")
+    if not isinstance(message, dict):
+        return False
+    content = message.get("content")
     if isinstance(content, str):
         return bool(content.strip())
     if isinstance(content, list):
@@ -387,6 +397,44 @@ def _is_user_prompt_line(line: bytes) -> bool:
             for block in content
         )
     return False
+
+
+def turn_started_after(path: Path, generation: str, prompt_end: int | None, cutoff: float,
+                       latest_start: float | None = None) -> bool:
+    """Require a fresh initial prompt, even when subsequent steering advanced prompt_end."""
+    if type(prompt_end) is not int or prompt_end <= 0:
+        return False
+    with path.open("rb") as stream:
+        if prompt_end > os.fstat(stream.fileno()).st_size:
+            return False
+        start = max(0, prompt_end - RECOVERY_WINDOW)
+        stream.seek(start)
+        lines = stream.read(prompt_end - start).splitlines(keepends=True)
+    if start:
+        lines = lines[1:]  # The bounded window may start inside a row.
+    if not lines or not lines[-1].endswith(b"\n") or not _is_user_prompt_line(lines[-1]):
+        return False
+    boundary_known = start == 0
+    first_prompt = None
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except (ValueError, UnicodeError):
+            return False
+        if not isinstance(event, dict) or event.get("isSidechain"):
+            continue
+        if event.get("sessionId") and event["sessionId"] != generation:
+            return False
+        message = event.get("message")
+        if not isinstance(message, dict):
+            continue
+        if event.get("type") == "assistant" and message.get("stop_reason") == "end_turn":
+            boundary_known = True
+            first_prompt = None
+        elif first_prompt is None and event.get("type") == "user" and _is_user_prompt_line(line):
+            first_prompt = _record_time(event)
+    upper = time.time() if latest_start is None else min(latest_start, time.time())
+    return boundary_known and first_prompt is not None and cutoff < first_prompt <= upper
 
 
 def latest_user_prompt_end(path: Path, end_offset: int | None = None,
@@ -477,6 +525,7 @@ def read_assistant_records(
 
     records: list[AssistantRecord] = []
     observed_timestamp = 0.0
+    tool_turns = {}
     streaming = pending_tools is not None
     pending_files = _PendingDelta(pending_tools or {})
     initial_counts = occurrences if occurrences is not None else {}
@@ -593,9 +642,20 @@ def read_assistant_records(
                         prompt_end=pending[9] if len(pending) > 9 else None))
                 logger.warning("SendUserFile %s never resolved; releasing cursor", tool_id)
                 pending_files.pop(tool_id)
+            if streaming and prompt_end and isinstance(event.get("version"), str):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        tool_id = block.get("id")
+                        if isinstance(tool_id, str) and 0 < len(tool_id) <= 256:
+                            tool_turns[prompt_end] = (prompt_end, tool_id, event["version"], created_at,
+                                                      event.get("sessionId"))
+                            if len(tool_turns) > 4:
+                                del tool_turns[next(iter(tool_turns))]
+                            break
             row_text = "\n\n".join(str(block.get("text") or "") for block in content
                                      if isinstance(block, dict) and block.get("type") == "text").strip()
             row_text_hash = hashlib.sha256(row_text.encode()).hexdigest() if row_text else ""
+            normalized_row_hash = text_digest(row_text) if row_text else ""
             texts: list[str] = []
             text_start = 0
 
@@ -608,6 +668,8 @@ def read_assistant_records(
                     timestamp_present="timestamp" in event,
                     claude_session_id=str(event.get("sessionId") or ""),
                     prompt_end=prompt_end, row_text_hash=row_text_hash,
+                    normalized_row_hash=normalized_row_hash,
+                    claude_version=event["version"] if isinstance(event.get("version"), str) else "",
                 ))
                 texts.clear()
 
@@ -672,7 +734,8 @@ def read_assistant_records(
     ready = tuple(item for item in records if item.new_offset <= committed)
     if streaming:
         return AssistantRecordsRead(ready, committed, changed_counts, scan_offset,
-                                    partial_start, pending_files.changes, deferred, observed_timestamp, prompt_end)
+                                    partial_start, pending_files.changes, deferred, observed_timestamp, prompt_end,
+                                    tool_turns=tuple(tool_turns.values()))
     # Legacy callers rewind and reparse unresolved tools. The watcher persists
     # scan position, tool deltas and deferred records instead.
     for start, identity in reversed(counted):

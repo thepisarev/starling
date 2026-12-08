@@ -63,6 +63,12 @@ class ListStarling:
         del delivery_id
         self.prompts.append((session_id, text))
 
+    async def inspect(self, session_id: str) -> dict:
+        if self.list_error is not None:
+            raise self.list_error
+        active = any(item.get("id") == session_id and item.get("active") for item in self.sessions)
+        return {"id": session_id, "active": active}
+
 
 class TapMessage:
     def __init__(self, bot: FakeBot, text: str) -> None:
@@ -140,6 +146,127 @@ class SessionKeyboardTests(unittest.IsolatedAsyncioTestCase):
             effective_user=SimpleNamespace(id=1),
             effective_chat=SimpleNamespace(id=42, type="private"),
         )
+
+    def settings_update(self, key, owner=True):
+        update = self.command_update("/settings")
+        if not owner:
+            update.effective_user.id = 2
+        update.callback_query = SimpleNamespace(data=f"settings:{key}", answer=AsyncMock(),
+                                                 edit_message_text=AsyncMock())
+        return update
+
+    async def test_keyboard_switch_only_publishes_on_transition_in_general(self):
+        await self.bridge._sync_session_keyboard(self.bot)
+        update = self.settings_update("keyboard:0")
+        update.effective_message.message_thread_id = 43
+        await asyncio.gather(self.bridge.callback(update, None), self.bridge.callback(update, None))
+        self.assertEqual(len(self.bot.sent), 2)
+        self.assertEqual(update.callback_query.edit_message_text.await_count, 2)
+        self.assertIn("⬜", update.callback_query.edit_message_text.await_args.kwargs[
+            "reply_markup"].inline_keyboard[-1][0].text)
+        self.assertIsInstance(self.bot.sent[-1]["reply_markup"], ReplyKeyboardRemove)
+        self.assertNotIn("message_thread_id", self.bot.sent[-1])
+        self.bridge.state.close()
+        self.bridge = Bridge(self.bridge.config)
+        self.bridge.starling = self.starling
+        self.bridge.active_sessions_cache = self.starling.sessions
+        await self.bridge._sync_session_keyboard(self.bot, force=True)
+        self.assertEqual(len(self.bot.sent), 2)
+        await self.bridge.off(self.command_update("/off"), None)
+        await self.bridge.on(self.command_update("/on"), None)
+        self.assertEqual(len(self.bot.sent), 2)
+        await self.bridge.callback(self.settings_update("keyboard:1"), None)
+        self.assertIsInstance(self.bot.sent[-1]["reply_markup"], ReplyKeyboardMarkup)
+        await self.bridge._sync_session_keyboard(self.bot)
+        self.assertEqual(len(self.bot.sent), 3)
+
+    async def test_keyboard_enabled_while_off_is_published_once_on_resume(self):
+        await self.bridge.callback(self.settings_update("keyboard:0"), None)
+        await self.bridge.off(self.command_update("/off"), None)
+        sent = len(self.bot.sent)
+        click = self.settings_update("keyboard:1")
+        await self.bridge.callback(click, None)
+        await self.bridge._sync_session_keyboard(self.bot)
+        self.assertTrue(self.bridge.state.session_keyboard_enabled())
+        self.assertEqual(len(self.bot.sent), sent)
+        click.callback_query.edit_message_text.assert_awaited_once()
+        self.bridge._show_history = AsyncMock()
+        await self.bridge.on(self.command_update("/on"), None)
+        await self.bridge._sync_session_keyboard(self.bot)
+        self.assertEqual(len(self.bot.sent), sent + 1)
+        self.assertIsInstance(self.bot.sent[-1]["reply_markup"], ReplyKeyboardMarkup)
+
+    async def test_settings_callbacks_refresh_cloud_and_edit_in_place(self):
+        cloud = {"id": 10, "username": "bridge"}
+        calls = []
+        async def request(method, data):
+            calls.append((method, data))
+            if method == "getMe":
+                return cloud.copy()
+            cloud.update(data)
+            return True
+        self.bridge._cloud_settings_request = request
+        update = self.command_update("/settings")
+        update.effective_message.reply_text = AsyncMock()
+        await self.bridge.settings(update, None)
+        markup = update.effective_message.reply_text.await_args.kwargs["reply_markup"]
+        self.assertEqual([row[0].text for row in markup.inline_keyboard], [
+            "⬜ Показывать работу вживую", "⬜ Ветки по сессиям", "⬜ 🔒 Боковая панель веток",
+            "✅ Нижняя клавиатура сессий"])
+        self.assertEqual([row[0].callback_data for row in markup.inline_keyboard], [
+            "settings:live:1", "settings:topics:1", "settings:unavailable", "settings:keyboard:0"])
+        for key, field in (("topics", "has_topics_enabled"), ("sidebar", "has_topic_sidebar")):
+            click = self.settings_update(key + ":1")
+            before = len(calls)
+            await asyncio.gather(self.bridge.callback(click, None), self.bridge.callback(click, None))
+            self.assertEqual(calls[before:], [("setMySettings", {field: True, "allows_users_to_create_topics": False}),
+                                          ("getMe", {})])
+            self.assertEqual(click.callback_query.edit_message_text.await_count, 2)
+        self.assertTrue(self.bridge.topics.enabled)
+        self.assertTrue(self.bridge.topics.sidebar)
+        click = self.settings_update("live:1")
+        await self.bridge.callback(click, None)
+        self.assertTrue(self.bridge.state.work_view_enabled())
+        click.callback_query.edit_message_text.assert_awaited_once()
+        click = self.settings_update("topics:0")
+        await self.bridge.callback(click, None)
+        self.assertFalse(self.bridge.topics.enabled)
+        count = len(calls)
+        await self.bridge.callback(self.settings_update("sidebar:0"), None)
+        self.assertEqual(len(calls), count)
+
+    async def test_legacy_settings_button_refreshes_without_toggling(self):
+        self.bridge._cloud_settings_request = AsyncMock()
+        click = self.settings_update("topics")
+        await self.bridge.callback(click, None)
+        self.bridge._cloud_settings_request.assert_not_awaited()
+        markup = click.callback_query.edit_message_text.await_args.kwargs["reply_markup"]
+        self.assertEqual(markup.inline_keyboard[1][0].callback_data, "settings:topics:1")
+
+    async def test_settings_redrawn_after_write_if_confirmation_fails(self):
+        self.bridge._cloud_settings_request = AsyncMock(side_effect=[True, OSError()])
+        click = self.settings_update("topics:1")
+        await self.bridge.callback(click, None)
+        markup = click.callback_query.edit_message_text.await_args.kwargs["reply_markup"]
+        self.assertEqual(markup.inline_keyboard[1][0].callback_data, "settings:topics:0")
+        self.assertTrue(self.bridge.topics.enabled)
+
+    async def test_settings_reject_nonowner_and_keep_state_on_cloud_error(self):
+        self.bridge._cloud_settings_request = AsyncMock(side_effect=OSError())
+        for key in ("topics:1", "keyboard:0", "live:1"):
+            update = self.settings_update(key, owner=False)
+            await self.bridge.settings(update, None)
+            await self.bridge.callback(update, None)
+            self.assertEqual(update.effective_message.replies, [])
+            update.callback_query.edit_message_text.assert_not_awaited()
+        self.assertTrue(self.bridge.state.session_keyboard_enabled())
+        self.assertFalse(self.bridge.state.work_view_enabled())
+        self.bridge._cloud_settings_request.assert_not_awaited()
+        click = self.settings_update("topics:1")
+        await self.bridge.callback(click, None)
+        click.callback_query.edit_message_text.assert_not_awaited()
+        self.assertTrue(click.callback_query.answer.await_args.args[0])
+        self.assertFalse(self.bridge.topics.enabled)
 
     async def test_off_on_restores_keyboard_without_intermediate_poll(self):
         await self.bridge._sync_session_keyboard(self.bot)
@@ -225,6 +352,36 @@ class SessionKeyboardTests(unittest.IsolatedAsyncioTestCase):
         await self.bridge._sync_session_keyboard(self.bot)
         self.assertEqual(len(self.bot.sent), 1)
 
+    async def test_activity_updates_status_and_sessions_without_republishing_keyboard(self):
+        await self.bridge._sync_session_keyboard(self.bot)
+        turn = SimpleNamespace(agents={}, started=time.time(),
+                               generation="one")
+        self.bridge.work_cards.turns["kt-1"] = turn
+        await self.bridge._sync_session_keyboard(self.bot)
+        turn.agents["agent-id"] = "🤖 Explore · Read"
+        self.assertFalse(self.bridge.state.work_view_enabled())
+        text, _ = self.bridge._sessions_view(self.starling.sessions)
+        self.assertIn("⏳ orchard", text)
+        self.assertIn("🤖 Explore", text)
+        await self.bridge._sync_session_keyboard(self.bot)
+        self.assertIn("▶ orchard", self.labels(self.bot.sent[-1]))
+        self.bridge._reply_session = AsyncMock()
+        update = SimpleNamespace(effective_user=SimpleNamespace(id=1),
+                                 effective_chat=SimpleNamespace(id=42, type="private"),
+                                 effective_message=SimpleNamespace(reply_to_message=None))
+        self.bridge._resolve_target = AsyncMock(return_value="kt-1")
+        await self.bridge.status(update, None)
+        overview = self.bridge._reply_session.await_args.args[2]
+        self.assertIn("🤖 Explore", overview)
+        self.assertIn("weather", overview)
+        self.starling.sessions[0]["claude"]["status"] = "waiting"
+        await self.bridge._sync_session_keyboard(self.bot)
+        self.bridge.work_cards.turns.clear()
+        self.starling.sessions[0]["claude"]["status"] = "idle"
+        await self.bridge._sync_session_keyboard(self.bot)
+        self.assertEqual(len(self.bot.sent), 1)
+        self.assertEqual(self.bot.deleted, [])
+
     async def test_new_session_redraws_and_removes_the_old_keyboard(self) -> None:
         await self.bridge._sync_session_keyboard(self.bot)
         self.bridge.active_sessions_cache.append(session("ai-3", "atlas"))
@@ -298,15 +455,16 @@ class SessionKeyboardTests(unittest.IsolatedAsyncioTestCase):
             await self.bridge._session_key_pressed(update, "○ weather\nи ещё строка")
         )
 
-    async def test_dead_recipient_requires_explicit_selection(self) -> None:
+    async def test_confirmed_dead_recipient_switches_to_a_live_session(self) -> None:
         await self.bridge._sync_session_keyboard(self.bot)
+        self.bridge.state.set_setting("title:kt-1", "orchard")
         self.starling.sessions = [session("vp-2", "weather")]
         self.bridge.active_sessions_cache = list(self.starling.sessions)
         await self.bridge._sync_session_keyboard(self.bot)
         self.assertGreater(self.starling.list_calls, 0)
-        self.assertEqual(self.bridge.state.active_session(), "kt-1")
-        self.assertEqual(self.labels(self.bot.sent[-1]), ["○ weather"])
-        self.assertIn("остановлена", self.bot.sent[-1]["text"])
+        self.assertEqual(self.bridge.state.active_session(), "vp-2")
+        self.assertEqual(self.labels(self.bot.sent[-1]), ["▶ weather"])
+        self.assertIn("«orchard» закрыта", self.bot.sent[-1]["text"])
 
     async def test_no_live_sessions_removes_the_keyboard(self) -> None:
         await self.bridge._sync_session_keyboard(self.bot)

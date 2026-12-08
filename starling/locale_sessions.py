@@ -1,6 +1,11 @@
 """Telegram sessions, navigation, and attachment intake."""
 
 RU = {
+    "topic_finished_notice": "✓ сессия завершена",
+    "session_topic_unknown": "Не знаю, чья это тема — /sessions.",
+    "session_topic_keyboard_hint": "Переключить получателя можно в общей ветке.",
+    "session_topic_closed": "Сессия завершена. Открытые сессии — /sessions.",
+    "session_topic_link": "Открыть тему",
     "flood_ten": "{count} отправок за 10 минут",
     "flood_three": "{count} отправок за 3 минуты",
     "flood_paused": "⚠️ Мост приостановил доставку: {reason}. /queue — посмотреть, /resume — продолжить",
@@ -16,6 +21,8 @@ RU = {
     "sessions_heading": "Сессии {bridge}:",
     "sessions_context": ", контекст {percentage}%",
     "session_busy": "работает",
+    "session_waiting_owner": "ждёт тебя",
+    "session_long_task": "долгая задача",
     "session_idle": "ждёт",
     "session_stopped": "остановлена",
     "refresh_sessions": "Обновить",
@@ -26,6 +33,7 @@ RU = {
     "keyboard_many_questions": "{recipient}Вопросы ждут в нескольких сессиях. Ответь через Reply на нужный вопрос.",
     "keyboard_question": "{recipient}Ответ на вопрос без Reply уйдёт в «{session}». Reply выбирает свою сессию и вопрос. Отменить вопрос: /cancel",
     "keyboard_sending": "▶ Сообщения идут в «{title}».",
+    "keyboard_auto_switched": "Сессия «{old}» закрыта — сообщения теперь идут в «{title}».",
     "keyboard_stopped": "Сессия «{title}» остановлена. Сообщения не отправляются: выбери получателя внизу.",
     "keyboard_choose": "Получатель не выбран: нажми сессию внизу.",
     "keyboard_offline_question": "Ответ без Reply уйдёт на вопрос сессии «{session}». Живых сессий в списке нет. Отменить вопрос: /cancel",
@@ -122,6 +130,11 @@ RU = {
 }
 
 EN = {
+    "topic_finished_notice": "✓ session ended",
+    "session_topic_unknown": "I don’t know which session this topic belongs to. See /sessions.",
+    "session_topic_keyboard_hint": "Switch recipients in the general chat.",
+    "session_topic_closed": "Session ended. See /sessions for open sessions.",
+    "session_topic_link": "Open topic",
     "flood_ten": "{count} sends in 10 minutes",
     "flood_three": "{count} sends in 3 minutes",
     "flood_paused": "⚠️ Delivery paused after {reason}. Check /queue or use /resume to continue.",
@@ -137,6 +150,8 @@ EN = {
     "sessions_heading": "{bridge} sessions:",
     "sessions_context": ", context {percentage}%",
     "session_busy": "working",
+    "session_waiting_owner": "waiting for you",
+    "session_long_task": "long-running task",
     "session_idle": "idle",
     "session_stopped": "stopped",
     "refresh_sessions": "Refresh",
@@ -147,6 +162,7 @@ EN = {
     "keyboard_many_questions": "{recipient}Several sessions have questions. Reply directly to the one you want to answer.",
     "keyboard_question": "{recipient}Plain text answers the question in {session}. Reply directly to choose a different question, or use /cancel.",
     "keyboard_sending": "▶ Messages go to {title}.",
+    "keyboard_auto_switched": "{old} has stopped — messages now go to {title}.",
     "keyboard_stopped": "{title} has stopped. Choose a session below to send messages.",
     "keyboard_choose": "Choose a session below to send messages.",
     "keyboard_offline_question": "Plain text answers the question in {session}. No live sessions listed. Cancel with /cancel.",

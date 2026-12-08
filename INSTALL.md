@@ -11,3 +11,5 @@ Run `~/.local/bin/starling-bot-connect` to connect the bot token and your numeri
 For voice transcription, set `STT_BASE_URL`, `STT_API_KEY`, and `STT_MODEL` in `~/.config/starling-telegram/env`, then run `systemctl --user restart starling-telegram.service`. See `env.example` for the optional local Telegram Bot API setting.
 
 The Telegram interface defaults to English. Set `BOT_LANG=ru` or `BOT_LANG=en` in the bot’s environment file and restart the service to switch languages. `STARLING_LANG` is an alias. If both are set, `BOT_LANG` takes precedence.
+
+Open `/settings` in the bot to toggle live work previews, session topics, the topic sidebar, and the session keyboard in the general chat. Live previews start off and the session keyboard starts on.

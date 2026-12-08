@@ -13,9 +13,9 @@ Run many live Claude Code sessions from your phone — real CLI, voice, large fi
 
 </div>
 
-https://github.com/user-attachments/assets/c3989db8-db5b-400e-bf27-5ffff9d6bd96
+https://github.com/user-attachments/assets/cb02c581-dfaa-4bb5-ac0b-eacd4dfd87ea
 
-> **v0.9 — early release.** Used daily by its author for months, new to everyone else. If install fails, please [open an issue](../../issues) — it gets fixed fast.
+> **v0.11 — early release.** Used daily by its author for months, new to everyone else. If install fails, please [open an issue](../../issues) — it gets fixed fast.
 
 ---
 
@@ -29,7 +29,8 @@ It drives the **real interactive `claude`** in tmux on your own server. Not `cla
 
 Most Telegram bridges for Claude Code are weekend scripts: one session, plain text, and messages that vanish when Claude is busy. Starling started the same way — then it ran real development work every day, for months, and got fixed every time something was annoying:
 
-- **Many sessions, one chat.** Start, resume, rename, interrupt and stop sessions. Switch with one tap. Reply to any message and it goes to the session that wrote it.
+- **Many sessions, one chat.** Each session can get its own Telegram topic: write in a topic and it goes to that session, no switching. Or keep one chat with a session keyboard. Start, resume, rename, interrupt and stop sessions; reply to any message and it goes to the session that wrote it.
+- **See it work.** While Claude works, its topic shows one quiet status line — the Claude star, the current step and running agents. It is a Telegram draft, not a message: nothing piles up in the chat.
 - **Nothing gets lost.** Every incoming message is confirmed by Claude Code's own hooks, with a transcript watcher as a fallback. Messages sent while Claude is busy or compacting go into Claude's own queue. Restarts resume where they stopped.
 - **The real CLI.** Starling types into the session you would use yourself, so nothing is reimplemented and nothing is missing.
 - **Light.** One Python process and SQLite. Comfortable on a 2-CPU / 4 GB VPS next to several Claude sessions.
@@ -40,15 +41,18 @@ Most Telegram bridges for Claude Code are weekend scripts: one session, plain te
 | | |
 |---|---|
 | **Sessions** | list, switch, start, resume by ID, rename, interrupt, stop; per-session history with paging |
+| **Topics** | optional: one Telegram topic per session, created on its first message and closed when the session ends; typing indicator in every busy topic |
+| **Live status** | a one-line draft in the session's topic: the Claude star pulses on every step, `✎ ⌕ ❯ ≡ ⇢` show what Claude is doing in plain words, `✗` marks a failed step, `🤖 N` counts running agents |
 | **Messaging** | text routed to the selected session; Reply routes to the source session; busy-session queueing |
-| **Delivery** | per-message confirmation via hooks; transcript fallback; pacing and an emergency brake against floods |
-| **Questions & approvals** | `AskUserQuestion`, MCP elicitation and tool permissions as one-time buttons; when Claude stops on any other terminal prompt, you get a card with its options |
+| **Delivery** | per-message confirmation via hooks; transcript fallback; pacing and an emergency brake against floods; text Claude Code showed on screen but never wrote to the transcript is detected and, with `/recovery on`, delivered |
+| **Questions & approvals** | `AskUserQuestion`, MCP elicitation and tool permissions as one-time colored buttons (allow in green, deny in red); the chosen option stays visible, the rest turn grey; when Claude stops on any other terminal prompt, you get a card with its options |
 | **Voice** | voice notes transcribed by any OpenAI-compatible endpoint — Groq, OpenAI or your local Whisper |
 | **Files** | photos, videos, documents up to 20 MB with the cloud Bot API, up to 2 GB with a local Bot API server; files are stored outside your repo and passed to Claude as paths |
 | **Files back** | Claude can send you images and documents; `/file <path>` fetches one on demand |
 | **Control** | `/model`, `/effort`, `/compact`, `/context` with warnings at 70/85/95% |
 | **Rich answers** | Claude's Markdown — bold, code, lists and real tables — renders natively in Telegram |
 | **Terminal** | `/cap` — the live terminal with arrow, Enter, Esc, Tab and 1–9 keys in one message that redraws after each tap; `/x` interrupts the turn (Esc) |
+| **Settings** | `/settings` — one message with switches: live status, topics per session, topic sidebar, session keyboard |
 | **Ops** | `/status`, `/health`, `/queue`, `/off` · `/on` to pause the mirror without stopping Claude; the menu shows the everyday commands, `/help` lists all |
 
 ## Quick start
@@ -74,6 +78,8 @@ Most tools make you pick a compromise: weekend scripts drop messages when Claude
 | | **Starling** | Simple Telegram bots | Anthropic Remote Control | Anthropic Channels (Telegram) | Happy |
 |---|---|---|---|---|---|
 | Sessions from one chat | **many** | usually one | one per connection | one per bot | many |
+| One Telegram topic per session | **yes** | no | — | no | — |
+| Live status of the running turn | **yes** | no | in the Claude app | no | in the Happy app |
 | Attaches to your live tmux sessions | **yes** | rarely | its own session | its own session | no, sessions start via `happy` |
 | Real interactive CLI (hooks, MCP, statusline) | **yes** | often `claude -p` / SDK | yes | yes | wrapper |
 | Delivery confirmation per message | **yes** | no | — | no | — |
@@ -107,7 +113,8 @@ Telegram ──► Starling (one Python process, SQLite)
            tmux ──► claude  (your real interactive sessions)
                 │
    hooks ◄──────┘  UserPromptSubmit / Stop / PreToolUse confirm delivery,
-                   carry answers, questions and approvals back to Telegram
+                   carry answers, questions and approvals back to Telegram;
+                   tiny async tool hooks feed the live status line
 ```
 
 ## Contributing

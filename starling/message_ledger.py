@@ -26,6 +26,17 @@ logger = logging.getLogger(__name__)
 # request is settled long before this. Two minutes covers retries and clocks.
 UNBOUNDED_SETTLE_SECONDS = 120.0
 
+# These calls generate a service message even though they don't return a
+# Message. close/reopen/edit return only True, leaving its exact ID unknown.
+TOPIC_SERVICE_METHODS = {
+    "forum_topic_created": "createForumTopic",
+    "forum_topic_edited": "editForumTopic",
+    "forum_topic_closed": "closeForumTopic",
+    "forum_topic_reopened": "reopenForumTopic",
+}
+TOPIC_MESSAGE_METHODS = frozenset(TOPIC_SERVICE_METHODS.values())
+
+
 @dataclass
 class SendAttempt:
     key: str
@@ -233,7 +244,7 @@ class MessageLedger:
         for attempt in tuple(self.attempts.values()):
             if attempt.finished_at is None:
                 continue  # An in-flight callback still owns this identity.
-            bounds = (attempt.lower_id, attempt.upper_id, attempt.unbounded)
+            bounds = (attempt.lower_id, attempt.upper_id, attempt.unbounded, attempt.key.rpartition(":")[0])
             previous = completed.get(bounds)
             if previous is None:
                 completed[bounds] = attempt
@@ -403,6 +414,7 @@ class MessageLedger:
         now = self.clock()
         batch = updates if isinstance(updates, (list, tuple)) else [updates]
         messages = []
+        service_ids = set()
         for update in batch:
             if not isinstance(update, dict):
                 continue
@@ -411,17 +423,43 @@ class MessageLedger:
                     value = value.get('message')
                 sender = value.get('from') if isinstance(value, dict) else None
                 incoming = (key == 'message' and isinstance(sender, dict)
-                            and sender.get('id') == self.owner_id and sender.get('is_bot') is False)
+                            and sender.get('id') == self.owner_id and sender.get('is_bot') is False
+                            and not TOPIC_SERVICE_METHODS.keys() & value.keys())
                 message = self._message(value, now, incoming=incoming)
                 if message is not None:
                     messages.append(message)
+                    if (key == "message" and isinstance(sender, dict) and sender.get("is_bot") is True
+                            and isinstance(value.get("chat"), dict) and value["chat"].get("id") == self.owner_id
+                            and message.message_id not in service_ids):
+                        for field in TOPIC_SERVICE_METHODS.keys() & value.keys():
+                            service_ids.add(message.message_id)
+                            self._settle_topic_service(TOPIC_SERVICE_METHODS[field], value, message)
         self._save(messages)
         if messages or not self.reliable:
             self._commit()
 
+    def _settle_topic_service(self, method, value, message):
+        # An edit/close/reopen returns only True. Once its actual service
+        # message arrives, that reservation must not mask another missing ID.
+        prefix = f"{method}:{value.get('message_thread_id')}:"
+        candidates = [a for a in self.attempts.values() if a.key.startswith(prefix)
+                      and a.lower_id < message.message_id and (a.upper_id is None or message.message_id <= a.upper_id)]
+        if not candidates or self.db.execute("SELECT 1 FROM observed_messages WHERE chat_id=? AND message_id=?",
+                                             (self.owner_id, message.message_id)).fetchone():
+            return
+        attempt = min(candidates, key=lambda a: a.lower_id)
+        if attempt.count == 1:
+            del self.attempts[attempt.key]
+        else:
+            attempt.count -= 1
+        self._cached_gaps = None
+
     def send_count(self, endpoint: str, data: dict) -> int:
-        if (not endpoint.startswith(('send', 'copy', 'forward')) or endpoint == 'sendChatAction'
-                or not self._shared_chat(data.get('chat_id'))):
+        if not self._shared_chat(data.get('chat_id')):
+            return 0
+        if endpoint in TOPIC_MESSAGE_METHODS:
+            return 1
+        if not endpoint.startswith(('send', 'copy', 'forward')) or endpoint in {'sendChatAction', 'sendMessageDraft'}:
             return 0
         key = 'media' if endpoint == 'sendMediaGroup' else 'message_ids' if endpoint in {'copyMessages', 'forwardMessages'} else None
         if key:
@@ -436,11 +474,23 @@ class MessageLedger:
         count = self.send_count(endpoint, data)
         if not count:
             return None
-        attempt = SendAttempt(uuid4().hex, self.max_seen_id, count)
+        key = uuid4().hex
+        if endpoint in TOPIC_MESSAGE_METHODS and data.get("message_thread_id") and data.get("chat_id") == self.owner_id:
+            key = f"{endpoint}:{data['message_thread_id']}:{key}"
+        attempt = SendAttempt(key, self.max_seen_id, count)
         self.attempts[attempt.key] = attempt
         self._cached_gaps = None
         self._commit()
         return attempt
+
+    def _receipt_message(self, endpoint, value, chat_id):
+        if endpoint == "createForumTopic":
+            # Non-General topic IDs equal the ID of their creation service
+            # message (https://core.telegram.org/api/forum).
+            thread_id = (value.get("message_thread_id") if isinstance(value, dict)
+                         else getattr(value, "message_thread_id", None))
+            value = {"message_id": thread_id}
+        return self._message(value, self.clock(), chat_id=chat_id)
 
     @serialized
     def finish_send(self, attempt: SendAttempt | None, *, result: Any = None, rejected: bool = False,
@@ -450,7 +500,7 @@ class MessageLedger:
         if not rejected:
             batch = result if isinstance(result, (list, tuple)) else [result]
             messages = [message for value in batch
-                        if (message := self._message(value, self.clock(), chat_id=(data or {}).get('chat_id'))) is not None]
+                        if (message := self._receipt_message(endpoint, value, (data or {}).get('chat_id'))) is not None]
             self._save(messages)
             # Successful batch APIs may legitimately skip uncopyable items.
             # A parsed list is complete only when every returned item is valid.
@@ -484,7 +534,7 @@ class MessageLedger:
             return
         batch = result if isinstance(result, (list, tuple)) else [result]
         self._save([message for value in batch
-                    if (message := self._message(value, self.clock(), chat_id=data.get('chat_id'))) is not None])
+                    if (message := self._receipt_message(endpoint, value, data.get('chat_id'))) is not None])
         self._commit()
 
     @serialized

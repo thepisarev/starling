@@ -58,7 +58,11 @@ from .i18n import bot_language, tr
 from .config import Config
 from .intake import AdmissionJournal, AdmissionQueue
 from .delivery import BLOCKED_CARD_ATTEMPTS, LATE_ACK_SECONDS, QUEUED_REASON, delivery_signals
-from .outbound import OutboundLimiter
+from .work_events import read_events as read_work_events
+from .display_monitor import DisplayMonitor, MISSING_TURNS, parser_self_check
+from .display import DISPLAY_GRACE, discard_old_activity, normalize_reply, expire_activity, stopped_display, text_digest
+from .work_cards import WorkActivity
+from .outbound import ActivityFrameSkipped, OutboundLimiter
 from .lost_messages import loss_notice
 from .message_ledger import MessageLedger, ObservedUpdatesRequest
 from .context_status import (
@@ -90,7 +94,8 @@ except ModuleNotFoundError as error:
         raise
     project_family = None
 from .fast_send import FastSender
-from .starling import StarlingClient, StarlingControlNotSent, StarlingControlRejected, StarlingError, StarlingNotSent, StarlingSpawnError
+from .starling import StarlingClient, StarlingControlNotSent, StarlingControlRejected, StarlingError, StarlingNotSent, StarlingSpawnError, claude_is_free
+from .topics import TopicManager, is_topic_rejection
 from .state import StateStore
 from .transcript import (
     AssistantFile,
@@ -108,6 +113,7 @@ from .transcript import (
     transcript_fingerprint_matches,
     legacy_transcript_fingerprint,
     latest_user_prompt_end,
+    turn_started_after,
     read_assistant_records,
     read_assistant_text,
     _record_time,
@@ -142,13 +148,6 @@ ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 MODEL_SHORTCUTS = ("auto", "opus", "fable", "sonnet")
 MODEL_CONFIRMATION_PENDING = "__model_confirmation_pending__"
-# Claude Code reports "shell" when its turn is over but background tasks still
-# run; the prompt accepts input exactly as when "idle".
-CLAUDE_FREE_STATUSES = frozenset({"idle", "shell"})
-
-
-def claude_is_free(claude: Any, *, default: str = "") -> bool:
-    return str((claude or {}).get("status") or default) in CLAUDE_FREE_STATUSES
 SCREEN_CAPTURE_LINES = 60
 SCREEN_MAX_CHARS = 3500  # <pre> and escaping must fit Telegram's 4096
 SCREEN_BUTTON_TTL = 1800
@@ -256,7 +255,16 @@ class Bridge:
         config.events_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         config.decisions_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         config.questions_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.display_monitor = DisplayMonitor()
         self.state = StateStore(config.state_db)
+        self.topics = TopicManager(
+            self.state, reserve=lambda bot, **kw: self._reserve_outgoing(bot, **kw),
+            record_message=self._record_session_message,
+        )
+        self.topic_registry_poll = None
+        self.topic_stop_deadlines: dict[str, float] = {}
+        self.startup_topics = {row["session_id"] for row in self.state.topics(self.state.owner_chat())
+                               if row["status"] in {"open", "closing"}}
         if self.state.get_setting("delivery_warning_at"):
             # Only the old minute-based policy wrote this key. Retire its pause
             # on upgrade, keeping the timestamps for pacing.
@@ -271,6 +279,10 @@ class Bridge:
         self.lost_message_retry_at = 0.0
         self.state.recover_attachment_insertions()
         self.started_at = time.time()
+        self.work_cards = WorkActivity(self, lambda text: _redact_secrets(text, self.config.telegram_bot_token))
+        self.work_discard_before = self.started_at
+        self.state.set_setting("display_discard_before", str(self.started_at))
+        discard_old_activity(config.data_dir / "activity", self.started_at)
         self.state.recover_deliveries()
         # Pending and partially acknowledged deliveries retain durable ownership.
         # Only eligibility/generation/watermark checks may retire them.
@@ -310,8 +322,9 @@ class Bridge:
         # Recognition is slow: it must never hold the slot a file update awaits.
         self.attachment_voice_slots = asyncio.Semaphore(3)
         self.attachment_download_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
-        self.attachment_keyboards: dict[tuple[str, bool], tuple[float, InlineKeyboardMarkup]] = {}
+        self.attachment_keyboards: dict[tuple[str, bool, bool], tuple[float, InlineKeyboardMarkup]] = {}
         self.attachment_prune_at = 0.0
+        self.activity_prune_at = 0.0
         self.attachment_stopping = False
         self.voice_task: asyncio.Task[None] | None = None
         self.session_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -323,6 +336,7 @@ class Bridge:
         self.event_retry_after: dict[str, float] = {}
         self.active_sessions_cache: list[dict[str, Any]] = []
         self.active_sessions_refreshed_at = 0.0
+        self.typing_sent_at: dict[tuple[int, int | None], float] = {}
         self.session_stopped_at: dict[str, float] = {}
         self.tui_gate_seen: dict[str, tuple[str, float]] = {}
         self.tui_gate_generations: dict[str, str] = {}
@@ -400,6 +414,8 @@ class Bridge:
             if len(rows) == 1:
                 owners[str(rows[0]["id"])] = rows[0]
         ids = set(owners)
+        # Capture liveness even when muted or before the first topic sync.
+        self.startup_topics.difference_update(ids)
         if fresh_poll:
             shrinking = bool(self.confirmed_owner_ids - ids)
             if shrinking and self.suspect_owner_ids != ids:
@@ -484,6 +500,7 @@ class Bridge:
         signature = self._registry_signature()
         if (self.registry_snapshot is not None and not hook_events
                 and not self.registry_suspended and not getattr(self, "registry_failures", 0)
+                and not any(turn.idle_poll is not None for turn in self.work_cards.turns.values())
                 and signature == self.registry_signature
                 and time.monotonic() - self.registry_polled_at < 60):
             # Preserve raw ambiguous aliases; the UI cache only contains owners.
@@ -592,7 +609,82 @@ class Bridge:
     ) -> Any:
         if not await self._reserve_outgoing(bot, session_id=_session_id, mode=_mode):
             raise DeliveryPaused("Background delivery deferred")
-        return await bot.send_message(**kwargs)
+        return await self._session_send(bot, _session_id, bot.send_message, **kwargs)
+
+    def _record_session_message(self, session_id, sent, *, thread_id=None):
+        message_id = sent.get("message_id") if isinstance(sent, dict) else getattr(sent, "message_id", None)
+        result_thread = getattr(sent, "message_thread_id", None)
+        if type(result_thread) is int:
+            thread_id = result_thread
+        if session_id and MessageLedger._positive_id(message_id) is not None:
+            self.work_cards.record_bot_message(session_id, thread_id=thread_id)
+        return sent
+
+    async def _session_send(self, bot, session_id, send, *, chat_id, heading="", text_limit=4096,
+                            general=False, **kwargs):
+        """Address a fresh message. Edits/deletes already address a chat-wide message ID."""
+        async def send_to(**payload):
+            sent = await send(chat_id=chat_id, **payload)
+            return self._record_session_message(
+                session_id, sent, thread_id=payload.get("message_thread_id"),
+            )
+
+        if not session_id or not self.topics.enabled or general:
+            return await send_to(**kwargs)
+        title = self._session_title(session_id)
+        row = self.state.topic(chat_id, session_id)
+        live = session_id in (self.live_owners or {})
+        if not live and not self.registry_available and (not row or row["status"] != "open"):
+            # Startup receipt recovery may run before the first registry poll.
+            # Require positive liveness before creating or reopening a topic.
+            try:
+                live = (await self.starling.inspect(session_id)).get("active") is True
+            except (StarlingError, OSError, ValueError, AttributeError):
+                live = False
+        if not live:
+            thread = row["thread_id"] if row and row["status"] in {"open", "closing", "closed"} else None
+        else:
+            if row and row["status"] in {"closed", "closing"}:
+                await self.topics.sync(bot, chat_id, session_id, active=True, title=title)
+            thread = await self.topics.thread_for(bot, chat_id, session_id, title)
+        field = "caption" if "caption" in kwargs else "text" if "text" in kwargs else None
+        if thread is not None:
+            threaded = dict(kwargs)
+            if heading and field:
+                threaded[field] = threaded[field].removeprefix(heading)
+            try:
+                return await send_to(message_thread_id=thread, **threaded)
+            except (BadRequest, Forbidden) as exc:
+                if not is_topic_rejection(exc):
+                    raise
+                self.topics.send_failed(chat_id, thread, exc)
+        # A reply to a topic message can implicitly target its original thread.
+        kwargs.pop("reply_to_message_id", None)
+        kwargs.pop("allow_sending_without_reply", None)
+        if field and not (heading and kwargs[field].startswith(heading)):
+            label = redact(title[:128])
+            formatted = html.escape(label) if kwargs.get("parse_mode") == "HTML" else label
+            fallback = tr("session_claude_heading", title=formatted, message=kwargs[field])
+            limit = 1024 if field == "caption" else text_limit
+            if len(fallback) <= limit:
+                kwargs[field] = fallback
+            elif "draft_id" not in kwargs:
+                # Keep a full caption or formatted body intact. A separate
+                # label is best-effort; the original delivery owns the receipt.
+                try:
+                    if await self._reserve_outgoing(bot, session_id=session_id):
+                        sent = await bot.send_message(chat_id=chat_id, text=tr("session_claude_heading",
+                                                      title=label, message="").rstrip())
+                        self._record_session_message(session_id, sent)
+                except TelegramError:
+                    logger.warning("Could not send the session label for an oversized fallback")
+
+        sent = await send_to(**kwargs)
+        # General-stream fallback replies still need an unambiguous recipient.
+        message_id = getattr(sent, "message_id", None)
+        if type(message_id) is int:
+            self.state.remember_route(message_id, session_id)
+        return sent
 
     def _source(self, session_id: str, timestamp: float = 0.0, *,
                 transcript: str = "", claude_id: str = "") -> dict:
@@ -606,6 +698,11 @@ class Bridge:
     def _source_allowed(self, session_id: str, source: dict) -> bool:
         path = source.get("transcript_path") or ""
         claude_id = source.get("claude_session_id") or ""
+        if source.get("origin") == "display" and (
+            self.state.get_setting("display_recovery") != "on"
+            or source.get("turn_stop", 0) <= float(self.state.get_setting("display_discard_before"))
+        ):
+            return False
         current = self._source(session_id)
         if path and current["transcript_path"] and path != current["transcript_path"]:
             return False
@@ -660,6 +757,9 @@ class Bridge:
                       settled_timestamp=record.created_at,
                       row_text_hash=record.row_text_hash, prompt_end=record.prompt_end,
                       start_offset=record.start_offset)
+        if record.text:
+            source.update(reply_digest=record.normalized_row_hash or text_digest(record.text),
+                          reply_normalized=normalize_reply(redact(record.text)))
         return source
 
     def _record_result_allowed(self, session_id: str, record: AssistantRecord, source: dict) -> bool:
@@ -1039,7 +1139,7 @@ class Bridge:
                         source = self._record_source(sid, record, transcript, claude_id)
                         if not self._source_allowed(sid, source) or not self._record_result_allowed(sid, record, source):
                             continue
-                        if record.text:
+                        if record.text and not self._display_owns_record(sid, source):
                             delivery_id = self._enqueue_text(sid, sid, record.text, "stopped-final:" + record.record_id, source=source)
                             item = self.state.delivery(delivery_id)
                             item["payload"]["stopped_final"] = proof
@@ -1111,8 +1211,8 @@ class Bridge:
             self.state.set_setting(f"dismiss:{chat_id}:{message_id}", "")
         await self._delete_expired_messages(context.bot)
 
-    async def _reply_ephemeral(self, update: Update, text: str, **kwargs: Any) -> Any:
-        sent = await update.effective_message.reply_text(text, **kwargs)
+    async def _reply_ephemeral(self, update: Update, text: str, *, session_id: str = "", **kwargs: Any) -> Any:
+        sent = await self._session_reply(update, session_id, text, **kwargs)
         chat_id = getattr(getattr(update, "effective_chat", None), "id", None) or self.state.owner_chat()
         if sent is not None and chat_id is not None:
             self.state.schedule_message_delete(chat_id, sent.message_id, time.time() + 10)
@@ -1195,7 +1295,15 @@ class Bridge:
             # A terminal control key has no queue item.
             if bot is not None and chat_id is not None and message_id is not None and not getattr(update, "callback_query", None):
                 await self._set_delivery_reaction(bot, chat_id, message_id, "👌")
-            await self._reply_session(update, session_id, delivery_signals("delivered", title).receipt_text)
+            topic_session = self._topic_target(update)
+            text = delivery_signals("delivered", title).receipt_text
+            if topic_session is None:
+                sent = await self._reply_general(update, text)
+                self._record_session_message(session_id, sent)
+                if sent is not None:
+                    self.state.remember_route(sent.message_id, session_id)
+            elif topic_session != session_id:
+                await self._reply_session(update, session_id, text)
 
     def _remember_queued_signal(self, update: Update) -> None:
         if getattr(update, "callback_query", None):
@@ -1229,7 +1337,11 @@ class Bridge:
                     # A failed receipt creation on this input does not make
                     # another batch's existing, editable shared receipt final.
                     outcomes["signal_receipt_terminal"] = receipt_state["signal_receipt_terminal"]
-                receipt_done = deferred_receipt or receipt_state["signal_receipt_terminal"] or (
+                # A failure card already names the recipient and explains the problem.
+                quiet_input = (item["input_in_session_topic"] and receipt_id is None
+                               and not item["removed"] and (signal.needs_card or
+                               item["status"] in {"pending", "inserting", "delivered"}))
+                receipt_done = quiet_input or deferred_receipt or receipt_state["signal_receipt_terminal"] or (
                     receipt_state["signal_receipt"] == signal.receipt_text
                     and (receipt_id is not None or item["signal_legacy_quiet"]))
                 if peer and item["delivery_id"] and receipt_done:
@@ -1271,8 +1383,13 @@ class Bridge:
                         if receipt_id is not None:
                             await bot.edit_message_text(chat_id=chat_id, message_id=receipt_id, text=signal.receipt_text)
                         elif not item["signal_legacy_quiet"]:
-                            sent = await bot.send_message(chat_id=chat_id, text=signal.receipt_text,
-                                reply_to_message_id=item["telegram_message_id"], allow_sending_without_reply=True)
+                            general = (not item["input_in_session_topic"] and not item["removed"]
+                                       and item["status"] in {"pending", "inserting", "delivered"})
+                            sent = await self._session_send(
+                                bot, item["session_id"], bot.send_message, chat_id=chat_id,
+                                text=signal.receipt_text, general=general,
+                                reply_to_message_id=item["telegram_message_id"], allow_sending_without_reply=True,
+                            )
                             receipt_id = sent.message_id
                         # Legacy rows with no known receipt never broadcast history.
                     except (BadRequest, Forbidden) as exc:
@@ -1345,7 +1462,10 @@ class Bridge:
                 if record.get("text") == text:
                     return
                 try:
-                    await bot.edit_message_text(chat_id=chat_id, message_id=old_id, text=text)
+                    edit_text = text
+                    if record.get("in_topic"):
+                        edit_text = text.removeprefix(tr("session_claude_heading", title=title, message=""))
+                    await bot.edit_message_text(chat_id=chat_id, message_id=old_id, text=edit_text)
                 except BadRequest as exc:
                     if "message is not modified" not in str(exc).lower():
                         if "message to edit not found" in str(exc).lower():
@@ -1366,7 +1486,8 @@ class Bridge:
                     record[event_key] = event_id
                 self.state.set_setting(key, json.dumps(record))
                 try:
-                    sent = await bot.send_message(chat_id=chat_id, text=text)
+                    sent = await self._session_send(bot, session_id, bot.send_message, chat_id=chat_id, text=text,
+                        heading=tr("session_claude_heading", title=title, message=""))
                 except (RetryAfter, BadRequest, Forbidden):
                     record["delivery_status"] = "pending"
                     self.state.set_setting(key, json.dumps(record))
@@ -1376,6 +1497,7 @@ class Bridge:
                     self.state.set_setting(key, json.dumps(record))
                     raise
                 old_id = sent.message_id
+                record["in_topic"] = isinstance(getattr(sent, "message_thread_id", None), int)
                 self.state.remember_route(old_id, session_id)
                 if record.get("message_id") and not record.get("completed"):
                     self.state.schedule_message_delete(chat_id, record["message_id"], time.time())
@@ -1435,7 +1557,27 @@ class Bridge:
     async def guard(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
-        del context
+        # Only a service event authored by our bot can resolve an uncertain
+        # create. Owners can create another topic with exactly the same name.
+        message = getattr(update, "message", None)
+        created = getattr(message, "forum_topic_created", None)
+        if created is not None:
+            chat = update.effective_chat
+            thread_id = getattr(message, "message_thread_id", None) or message.message_id
+            if (chat is not None and chat.type == "private"
+                    and chat.id == self.config.allowed_user_id
+                    and getattr(message.from_user, "id", None) == context.bot.id):
+                self.topics.observe_created(chat.id, thread_id, created.name, message.date.timestamp())
+                self.state.claim_update(update.update_id)
+            elif self.allowed(update):
+                self.state.claim_update(update.update_id)
+            raise ApplicationHandlerStop
+        if any(getattr(message, field, None) is not None for field in (
+                "forum_topic_edited", "forum_topic_closed", "forum_topic_reopened",
+                "general_forum_topic_hidden", "general_forum_topic_unhidden")):
+            if self.allowed(update):
+                self.state.claim_update(update.update_id)
+            raise ApplicationHandlerStop
         if not self.allowed(update):
             raise ApplicationHandlerStop
         if isinstance(update, Update) and getattr(update, "message_reaction", None) is not None:
@@ -1455,12 +1597,36 @@ class Bridge:
         # Slow work belongs to per-session workers, never to this update loop.
         words = str(getattr(message, "text", None) or "").split(maxsplit=1)
         command = words[0].split("@", 1)[0] if words else ""
-        ordinary = (message is not None and not getattr(update, "callback_query", None)
+        callback = getattr(update, "callback_query", None)
+        topic = self._incoming_topic(update) if message is not None and not callback else None
+        if not callback and command not in {"/sessions", "/health", "/help"}:
+            if topic is None and getattr(message, "is_topic_message", None) is True:
+                if self.state.claim_update(update.update_id):
+                    await message.reply_text(tr("session_topic_unknown"),
+                                             message_thread_id=message.message_thread_id)
+                raise ApplicationHandlerStop
+            if topic and topic["status"] in {"closed", "closing"}:
+                if self.state.claim_update(update.update_id):
+                    try:
+                        await message.reply_text(tr("session_topic_closed"),
+                                                 message_thread_id=message.message_thread_id)
+                    except TelegramError as exc:
+                        if not is_topic_rejection(exc):
+                            raise
+                        # Some clients disallow even the bot's reply after closure.
+                        self.topics.send_failed(topic["chat_id"], topic["thread_id"], exc)
+                        await self._reply_general(update, f"{topic['name']} · Claude\n{tr('session_topic_closed')}")
+                raise ApplicationHandlerStop
+        ordinary = (message is not None and not callback
                     and (not command.startswith("/") or command in {"/model", "/effort", "/compact"}))
         if not ordinary and not self.state.claim_update(update.update_id):
             raise ApplicationHandlerStop
         if ordinary and self.state.update_processed(update.update_id):
             raise ApplicationHandlerStop
+        if topic:
+            self.work_cards.record_owner_message(topic["session_id"])
+        elif message is not None and not callback and getattr(message, "is_topic_message", None) is not True:
+            self.work_cards.record_owner_message(None, general=True)
         # Refresh in parallel; the delivery worker revalidates ownership before
         # sending. A registry scan must not hold keyboard taps behind prompts.
         if self.registry_refresh_task is None or self.registry_refresh_task.done():
@@ -1498,7 +1664,7 @@ class Bridge:
             self._discard_muted_queues()
         self.state.set_setting("muted", "0")
         self.activate_hooks()
-        await update.effective_message.reply_text(
+        await self._reply_general(update,
             tr("welcome", bridge=BRIDGE_NAME)
         )
         await self.sessions(update, None)
@@ -1509,7 +1675,7 @@ class Bridge:
         if not self.allowed(update):
             return
         if self.state.pending_question() is not None:
-            await update.effective_message.reply_text(
+            await self._reply_general(update,
                 tr("answer_pending_first")
             )
             return
@@ -1525,6 +1691,9 @@ class Bridge:
         # Removal may reach Telegram even if its HTTP reply is lost. Invalidate
         # the publication before dispatch so /on always restores the keyboard.
         async with self.session_keyboard_lock:
+            if not self.state.session_keyboard_enabled():
+                await self._reply_general(update, tr("bridge_muted"))
+                return
             try:
                 keyboard = json.loads(self.state.get_setting("session_keyboard") or "{}")
             except json.JSONDecodeError:
@@ -1533,7 +1702,7 @@ class Bridge:
                 keyboard = {}
             keyboard.update(signature="", delivery="removed")
             self.state.set_setting("session_keyboard", json.dumps(keyboard, ensure_ascii=False))
-            await update.effective_message.reply_text(
+            await self._reply_general(update,
                 tr("bridge_muted"),
                 reply_markup=ReplyKeyboardRemove(),
             )
@@ -1557,7 +1726,7 @@ class Bridge:
         self.activate_hooks()
         self.active_sessions_cache = sessions
         self.active_sessions_refreshed_at = time.monotonic()
-        await update.effective_message.reply_text(
+        await self._reply_general(update,
             tr("bridge_on")
         )
         await self._sync_session_keyboard(update.effective_message.get_bot(), force=True)
@@ -1614,6 +1783,9 @@ class Bridge:
 
     def _discard_muted_queues(self) -> None:
         """Discard bridge notifications accumulated around a muted window."""
+        self.work_discard_before = time.time()
+        self.display_monitor.sessions.clear()
+        self.state.set_setting("display_discard_before", str(time.time()))
         for event_path in self.config.events_dir.glob("*.json"):
             event = load_event(event_path)
             event_id = event_path.stem
@@ -1669,6 +1841,14 @@ class Bridge:
             [claude_session_id, response_offset]
         )
 
+    async def _reply_general(self, update: Update, text: str, **kwargs: Any) -> Any:
+        message = update.effective_message
+        if isinstance(getattr(message, "message_thread_id", None), int):
+            # Message.reply_text inherits its source thread in PTB.
+            return await message.get_bot().send_message(
+                chat_id=update.effective_chat.id, text=text, **kwargs)
+        return await message.reply_text(text, **kwargs)
+
     async def sessions(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE | None
     ) -> None:
@@ -1683,13 +1863,38 @@ class Bridge:
             )
             sessions = await self.starling.list_sessions(active_only=not show_all)
             self._cache_live_sessions(sessions)
-            self._select_live_session(sessions)
+            if not self._incoming_topic(update):
+                self._select_live_session(sessions)
         except Exception:
             logger.exception("Unable to list starling sessions")
-            await update.effective_message.reply_text(tr("sessions_unavailable"))
+            await self._reply_general(update, tr("sessions_unavailable"))
             return
         text, keyboard = self._sessions_view(sessions)
-        await update.effective_message.reply_text(text, reply_markup=keyboard)
+        await self._reply_general(update, text, reply_markup=keyboard)
+
+    def _waiting_for_owner(self, session_id, claude):
+        return claude.get("status") == "waiting" or bool(self.state.get_setting(f"waiting_card_id:{session_id}"))
+
+    def _activity_label(self, item: dict[str, Any]) -> tuple[str, str]:
+        session_id = str(item.get("id") or "")
+        if not item.get("active", True):
+            return "⚪", tr("session_stopped")
+        claude = item.get("claude") or {}
+        turn = self.work_cards.turns.get(session_id)
+        if turn and claude.get("sessionId") and turn.generation != claude["sessionId"]:
+            turn = None
+        agents = self.work_cards.session_agents(session_id, claude.get("sessionId"), turn)
+        if self._waiting_for_owner(session_id, claude):
+            icon, status = "⏸", tr("session_waiting_owner")
+        elif turn and (agents or time.time() - turn.started >= 120):
+            icon, status = "⏳", tr("session_long_task")
+        elif turn or claude.get("status") == "busy":
+            icon, status = "⚙", tr("session_busy")
+        else:
+            icon, status = "🟢", tr("session_idle")
+        if agents:
+            status += " · " + ", ".join(redact(str(agent)).split(" · ", 1)[0] for agent in agents[:8])
+        return icon, status
 
     def _sessions_view(
         self, sessions: list[dict[str, Any]]
@@ -1710,22 +1915,19 @@ class Bridge:
                 continue
             title = str(item.get("title") or session_id)
             self._remember_session_info(item)
-            claude_status = str((item.get("claude") or {}).get("status") or "")
             snapshot = self._snapshot_for_info(item)
             percentage = context_percentage(snapshot) if snapshot else None
             context_label = tr("sessions_context", percentage=percentage) if percentage is not None else ""
-            if item.get("active") and claude_status == "busy":
-                icon, status = "🟡", tr("session_busy")
-            elif item.get("active"):
-                icon, status = "🟢", tr("session_idle")
-            else:
-                icon, status = "⚪", tr("session_stopped")
+            icon, status = self._activity_label(item)
             selected = " ✓" if session_id == active_id else ""
             lines.append(tr("session_row", icon=icon, title=title, status=status, context=context_label, selected=selected))
             label = tr("session_button", icon=icon, title=title[:42], selected=selected)
-            rows.append(
-                [InlineKeyboardButton(label, callback_data=f"session:{session_id}")]
-            )
+            row = [InlineKeyboardButton(label, callback_data=f"session:{session_id}")]
+            if self.topics.enabled:
+                link = self.topics.link(self.state.owner_chat(), session_id)
+                if link:
+                    row.append(InlineKeyboardButton(tr("session_topic_link"), url=link))
+            rows.append(row)
         rows.append([InlineKeyboardButton(tr("refresh_sessions"), callback_data="sessions:refresh")])
         return "\n".join(lines), InlineKeyboardMarkup(rows)
 
@@ -1766,14 +1968,15 @@ class Bridge:
         # Plain titles; equal titles get the shortest id tail unique among them,
         # independent of the ▶/○ mark so a session keeps its label across switches.
         # Telegram strips trailing spaces from a tapped label, so a cut must too.
-        names = {sid: title[:40].rstrip() for sid, title in live.items()}
+        base_names = {sid: title[:40].rstrip() for sid, title in live.items()}
+        names = dict(base_names)
         for sid in names:
-            twins = [other for other, name in names.items() if name == live[sid][:40].rstrip()]
+            twins = [other for other, name in base_names.items() if name == base_names[sid]]
             if len(twins) > 1:
                 for tail in (sid[-4:], sid[-8:], sid):
                     if sum(other.endswith(tail) for other in twins) == 1:
                         break
-                names[sid] = f"{live[sid][:40].rstrip()} · {tail}"
+                names[sid] = f"{base_names[sid]} · {tail}"
         buttons = [
             (f"{SESSION_KEY_ACTIVE if sid == active_id else SESSION_KEY_OTHER}{names[sid]}", sid)
             for sid, title in sorted(live.items(), key=lambda pair: (pair[1].casefold(), pair[0]))
@@ -1791,6 +1994,8 @@ class Bridge:
         if chat_id is None:
             return
         async with self.session_keyboard_lock:
+            if self.muted():
+                return
             try:
                 record = json.loads(self.state.get_setting("session_keyboard") or "{}")
             except json.JSONDecodeError:
@@ -1875,11 +2080,15 @@ class Bridge:
                     if self.state.active_session() == selected:
                         self._cache_live_sessions(confirmed)
             # Selects a recipient when none is set and follows a stopped one
-            # only into its resumed conversation; it never picks a stranger.
+            # into its resumed conversation; when starling confirms the stop and the
+            # conversation did not resume, moves to the session the owner used last.
             if not self._pending_text_questions() and not self.muted():
                 self._select_live_session(self.active_sessions_cache)
+                await self._switch_from_stopped_recipient(self.active_sessions_cache)
 
             def view() -> tuple[str, str, Any, list[tuple[str, str]], str | None]:
+                if not self.state.session_keyboard_enabled():
+                    return "disabled", tr("bridge.settings.keyboard_off"), ReplyKeyboardRemove(), [], None
                 questions = self._pending_text_questions()
                 muted = self.muted()
                 buttons, active_id = self._session_keyboard_view(self.active_sessions_cache)
@@ -1909,6 +2118,9 @@ class Bridge:
                         text = (
                             tr("keyboard_question", recipient=recipient, session=questions[0].get('session_id'))
                         )
+                    elif active_title and self._auto_switched_from(active_id):
+                        text = tr("keyboard_auto_switched", title=active_title,
+                                  old=self._auto_switched_from(active_id))
                     elif active_title:
                         text = tr("keyboard_sending", title=active_title)
                     elif self.state.active_session():
@@ -1934,16 +2146,21 @@ class Bridge:
             # await. Recompute the state afterwards and replace the stale notice.
             for _ in range(3):
                 signature, text, markup, buttons, active_id = view()
+                if (signature == record.get("prepared_signature") == "disabled"
+                        and record.get("delivery") in {"uncertain", "prepared"}):
+                    # Removing the keyboard is a single notice. A missing receipt
+                    # may mean it was delivered just before a restart.
+                    return
                 if record.get("delivery") == "prepared" and record.get("prepared_signature") == signature:
                     # A process died during dispatch. Bound the recovery retry
                     # just as for a lost HTTP response.
                     record["delivery"] = "uncertain"
                     flood_wait(30.0)
                     return
-                if (not force and record.get("delivery") == "confirmed"
+                if ((not force or signature == "disabled") and record.get("delivery") == "confirmed"
                         and record.get("signature") == signature):
                     return
-                if self.muted() and not record.get("signature"):
+                if self.muted() and signature != "disabled" and not record.get("signature"):
                     return
                 labels = dict(buttons)
                 generations = record.get("generations") or ([record["labels"]] if record.get("labels") else [])
@@ -2031,6 +2248,14 @@ class Bridge:
         }
         # Matching recent identity is required for selection. Any expired or
         # unrecognized marker is still an action, with an explicit stale reply.
+        if self._topic_target(update):
+            now = time.time()
+            last_hint = self.state.get_setting("topic_keyboard_hint_at")
+            if last_hint is None or now - float(last_hint) >= 600:
+                self.state.set_setting("topic_keyboard_hint_at", str(now))
+                await message.reply_text(tr("session_topic_keyboard_hint"),
+                                         message_thread_id=message.message_thread_id)
+            return True
         if len(matches) != 1:
             await self._reply_ephemeral(update, tr("old_session_button"))
             await self._sync_session_keyboard(message.get_bot(), force=True)
@@ -2161,6 +2386,60 @@ class Bridge:
                 return live[session_id]
         return None
 
+    def _auto_switched_from(self, active_id: str | None) -> str:
+        """Title of the stopped session the bridge moved away from, if it did."""
+        try:
+            record = json.loads(self.state.get_setting("auto_switch") or "{}")
+        except ValueError:
+            return ""
+        if not active_id or record.get("to") != active_id:
+            return ""
+        old = str(record.get("from") or "")
+        return self.state.get_setting(f"title:{old}") or old
+
+    async def _switch_from_stopped_recipient(
+        self, sessions: list[dict[str, Any]], *, exclude: set[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """The recipient's session stopped: move to the live session the owner used last.
+
+        Only after starling confirms the stop (a partial snapshot must not move the
+        owner's messages), and only when the same conversation did not resume
+        elsewhere (_select_live_session follows that). Candidates rank by the
+        owner's last message to them, then by recent selection.
+        """
+        selected = self.state.active_session()
+        if not selected or self.muted() or self._pending_text_questions():
+            return None
+        live = {
+            str(item.get("id") or ""): item for item in sessions
+            if item.get("active") and item.get("id")
+            and str(item["id"]) not in (exclude or set()) and str(item["id"]) != selected
+        }
+        if not live or any(str(item.get("id")) == selected and item.get("active") for item in sessions):
+            return None
+        if self._resumed_successor(selected, live) is not None:
+            return None
+        try:
+            info = await self.starling.inspect(selected)
+        except (StarlingError, OSError, ValueError):
+            return None
+        if info.get("active") is not False or self.state.active_session() != selected:
+            return None
+        activity = self.state.owner_activity()
+        recent = self.state.recent_sessions()
+
+        def rank(session_id: str) -> tuple[float, int, str]:
+            position = recent.index(session_id) if session_id in recent else len(recent)
+            return (activity.get(session_id, 0.0), -position, session_id)
+
+        target = max(live, key=rank)
+        self.state.set_active_session(target)
+        self.state.set_setting("auto_switch", json.dumps({"from": selected, "to": target}))
+        self._subscribe_live(live[target])
+        self._remember_session_info(live[target])
+        logger.info("recipient %s stopped; switched to %s", selected, target)
+        return live[target]
+
     async def _follow_resumed_queue(self, stopped: str) -> str | None:
         """Move a stopped session's queue into the conversation's new session.
 
@@ -2205,6 +2484,7 @@ class Bridge:
                 return self.state.active_session()
             self._cache_live_sessions(sessions)
         self._select_live_session(sessions, exclude=exclude)
+        await self._switch_from_stopped_recipient(sessions, exclude=exclude)
         # _route_prompt verifies liveness and reports the stopped recipient.
         return self.state.active_session()
 
@@ -2233,6 +2513,52 @@ class Bridge:
         payload = json.loads(row[1])
         return (str(row[0]), payload) if isinstance(payload, dict) else None
 
+    def _button_style(self, session_id: str, style: str) -> dict:
+        return {"api_kwargs": {"style": style}} if self.state.work_view_enabled() else {}
+
+    def _choice_style(self, label: str) -> str:
+        word = label.strip().casefold()
+        if word in self.WAITING_REFUSALS:
+            return "danger"
+        return "success" if word in {"yes", "да", "confirm", "подтвердить"} else "primary"
+
+    async def _edit_choice(self, query: Any, session_id: str, fallback: Any = None,
+                           *, text: str | None = None) -> None:
+        edit = query.edit_message_reply_markup if text is None else query.edit_message_text
+        kwargs = {} if text is None else {"text": text}
+        markup = getattr(getattr(query, "message", None), "reply_markup", None)
+        data = getattr(query, "data", None)
+        if (data and markup and self.state.work_view_enabled()
+                and any(b.callback_data == data for row in markup.inline_keyboard for b in row)):
+            rows = []
+            navigation = []
+            for row in markup.inline_keyboard:
+                buttons = []
+                for button in row:
+                    if not str(button.callback_data or "").startswith("action:"):
+                        buttons.append(button)
+                        navigation.append([button])
+                        continue
+                    picked = button.callback_data == data
+                    fields = {"disabled": {}}
+                    style = button.to_dict().get("style")
+                    if style:
+                        fields["style"] = style
+                    buttons.append(InlineKeyboardButton(
+                        ("✓ " if picked else "") + button.text, api_kwargs=fields,
+                    ))
+                rows.append(buttons)
+            if not navigation and fallback:
+                for row in fallback.inline_keyboard:
+                    rows.extend([button] for button in row if button.callback_data == f"capture:{session_id}")
+            try:
+                await edit(**kwargs, reply_markup=InlineKeyboardMarkup(rows))
+                return
+            except BadRequest:
+                if navigation and fallback is None:
+                    fallback = InlineKeyboardMarkup(navigation)
+        await edit(**kwargs, reply_markup=fallback)
+
     async def _hook_callback(self, update: Update, token: str) -> bool:
         # Serialize read/apply/consume across competing buttons and questions.
         async with self.session_locks["hook-callback"]:
@@ -2248,7 +2574,9 @@ class Bridge:
             if edit is not None:
                 try:
                     if result is not False:
-                        await edit(reply_markup=None)
+                        await self._edit_choice(update.callback_query, str(
+                            payload.get("session_id") or payload.get("starling_id") or ""
+                        ))
                     elif action == "attachment_auto_mode_not_now":
                         # Retain the same unconsumed token after a temporary
                         # refusal; the owner can retry without waiting for a poll.
@@ -2288,6 +2616,9 @@ class Bridge:
         self.remember_chat(update)
         data = query.data or ""
         try:
+            if data.startswith("settings:"):
+                await self._settings_callback(update, data.removeprefix("settings:"))
+                return
             if data.startswith("queue-why:"):
                 session_id = data.removeprefix("queue-why:")
                 await self._answer_callback(query)
@@ -2362,11 +2693,14 @@ class Bridge:
                                 await edit_markup(reply_markup=None)
                         except BadRequest:
                             pass
-                elif action in {"model_switch_choice", "permission"}:
+                elif (action in {"model_switch_choice", "permission"} or
+                      (action in {"stop", "stop_cancel", "attachment_clear_cancel",
+                                  "attachment_clear_confirm", "resume_choice"}
+                       and self.state.work_view_enabled())):
                     edit_markup = getattr(query, "edit_message_reply_markup", None)
                     if edit_markup is not None:
                         try:
-                            await edit_markup(reply_markup=None)
+                            await self._edit_choice(query, str(payload.get("session_id") or ""))
                         except BadRequest:
                             pass
                 return
@@ -2471,7 +2805,10 @@ class Bridge:
             elif result is True:
                 keyboard = self._tui_controls_keyboard(session_id)
             try:
-                await edit_markup(reply_markup=keyboard)
+                if waiting_card and result is True and payload.get("key") in {"Enter", "Escape"}:
+                    await self._edit_choice(query, session_id, keyboard)
+                else:
+                    await edit_markup(reply_markup=keyboard)
             except BadRequest:
                 pass
 
@@ -2517,7 +2854,7 @@ class Bridge:
             return
         projects = self._projects()
         if not projects:
-            await update.effective_message.reply_text(tr("no_projects"))
+            await self._reply_general(update, tr("no_projects"))
             return
         rows: list[list[InlineKeyboardButton]] = []
         for name in projects:
@@ -2525,7 +2862,7 @@ class Bridge:
             rows.append(
                 [InlineKeyboardButton(tr("project_new_button", project=name), callback_data=f"action:{token}")]
             )
-        await update.effective_message.reply_text(
+        await self._reply_general(update,
             tr("choose_project"),
             reply_markup=InlineKeyboardMarkup(rows),
         )
@@ -2550,7 +2887,7 @@ class Bridge:
             stamps = json.loads(self.state.get_setting("outgoing_times") or "[]")
             self.state.set_setting("outgoing_times", json.dumps([stamp for stamp in stamps if stamp > cutoff]))
             self.state.set_setting("delivery_paused", "0")
-            await update.effective_message.reply_text(tr("delivery_resumed"))
+            await self._reply_general(update, tr("delivery_resumed"))
             return
         projects = self._projects()
         if not query:
@@ -2577,7 +2914,7 @@ class Bridge:
             sources = self._resume_sources(projects)[exact_project]
             source = self._source_with_transcript(sources, context.args[1])
             if source is None:
-                await update.effective_message.reply_text(
+                await self._reply_general(update,
                     tr("project_session_missing")
                 )
                 return
@@ -2690,7 +3027,8 @@ class Bridge:
         if not session_id or not info.get("active"):
             raise StarlingError(tr("claude_inactive"))
         self._cache_live_sessions([*self.active_sessions_cache, info])
-        self.state.set_active_session(session_id)
+        if not self._topic_target(update):
+            self.state.set_active_session(session_id)
         self._remember_session_info(info)
         self._subscribe_live(info)
         await self._reply_session(
@@ -2705,7 +3043,7 @@ class Bridge:
             / f"{resume_uuid}.jsonl"
         )
         if not transcript.is_file():
-            await update.effective_message.reply_text(
+            await self._reply_general(update,
                 tr("project_session_missing")
             )
             return
@@ -2823,7 +3161,7 @@ class Bridge:
             catalog.append((latest.modified, project, count_label, latest.summary))
         catalog.sort(reverse=True)
         if not catalog:
-            await update.effective_message.reply_text(
+            await self._reply_general(update,
                 "\n\n".join(filter(None, (prefix, tr("no_saved_sessions"))))
             )
             return
@@ -2847,7 +3185,7 @@ class Bridge:
                     )
                 ]
             )
-        await update.effective_message.reply_text(
+        await self._reply_general(update,
             "\n".join(line for line in lines if line),
             reply_markup=InlineKeyboardMarkup(rows),
         )
@@ -2892,7 +3230,7 @@ class Bridge:
         )[:12]
         if not history:
             detail = tr("history_read_error") if failures else ""
-            await update.effective_message.reply_text(
+            await self._reply_general(update,
                 tr("no_project_history", project=project, detail=detail)
             )
             return
@@ -2957,7 +3295,7 @@ class Bridge:
         rows.append(
             [InlineKeyboardButton(tr("back_projects"), callback_data=f"action:{back}")]
         )
-        await update.effective_message.reply_text(
+        await self._reply_general(update,
             "\n".join(lines), reply_markup=InlineKeyboardMarkup(rows)
         )
 
@@ -2971,14 +3309,21 @@ class Bridge:
             return
         try:
             info = await self.starling.inspect(session_id)
-            token = self.state.create_action("stop", {"session_id": session_id})
+            group = f"stop:{uuid.uuid4().hex}"
+            token = self.state.create_action("stop", {"session_id": session_id}, group_id=group)
+            cancel_data = "sessions:refresh"
+            if self.state.work_view_enabled():
+                cancel = self.state.create_action("stop_cancel", {"session_id": session_id}, group_id=group)
+                cancel_data = f"action:{cancel}"
             keyboard = InlineKeyboardMarkup(
                 [
                     [
                         InlineKeyboardButton(
-                            tr("button_stop"), callback_data=f"action:{token}"
+                            tr("button_stop"), callback_data=f"action:{token}",
+                                **self._button_style(session_id, "danger")
                         ),
-                        InlineKeyboardButton(tr("button_cancel"), callback_data="sessions:refresh"),
+                        InlineKeyboardButton(tr("button_cancel"), callback_data=cancel_data,
+                            **self._button_style(session_id, "danger")),
                     ]
                 ]
             )
@@ -3020,16 +3365,17 @@ class Bridge:
         if message_id is not None and self.state.attachment_for_message(message_id) is not None:
             return
         reply_session = self._reply_target(update)
-        reply = getattr(message, "reply_to_message", None)
+        reply = _user_reply(message)
         unresolved_reply = reply is not None and reply_session is None
-        session_id = reply_session or await self._live_target()
+        topic_session = self._topic_target(update)
+        session_id = reply_session or topic_session or await self._live_target()
         if not session_id:
             # A file waits like text and voice do: kept in /queue without a
             # recipient, downloaded once the owner moves it to a live session.
             await self._hold_attachment_without_recipient(update)
             return
         questions = self._pending_text_questions()
-        if not unresolved_reply and not reply_session and any(str(item.get("session_id") or "") != session_id
+        if not unresolved_reply and not reply_session and not topic_session and any(str(item.get("session_id") or "") != session_id
                                      for item in questions):
             await message.reply_text(
                 tr("file_recipient_mismatch", session=session_id)
@@ -3064,10 +3410,12 @@ class Bridge:
             + (getattr(message, "caption", None) or ""), message_id,
             getattr(message, "media_group_id", None), file_id=telegram_media.file_id,
             inbox_only=inbox_only, title=title, original_name=original_name,
+            input_in_session_topic=self._topic_target(update) == session_id,
         )
         if item is None:
             return
-        if reply_session is None and not unresolved_reply:
+        self.work_cards.record_owner_message(session_id)
+        if topic_session is None and reply_session is None and not unresolved_reply:
             self.state.set_active_session(session_id)
         self._remember_queued_signal(update)
         self._background_receipt(update, session_id, title)
@@ -3092,7 +3440,7 @@ class Bridge:
         prefix = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}-"
         path = self.config.inbox_dir / "attachments" / "_queue" / _attachment_basename(original_name, prefix=prefix)
         group = getattr(message, "media_group_id", None)
-        reply = getattr(message, "reply_to_message", None)
+        reply = _user_reply(message)
         item = self.state.claim_attachment(
             getattr(update, "update_id", None), "", str(path), label,
             self._forward_note(message)
@@ -3202,7 +3550,8 @@ class Bridge:
                 if (is_voice and caption and completed and not completed["removed"]
                         and self.state.owner_chat() is not None):
                     try:
-                        sent = await bot.send_message(chat_id=self.state.owner_chat(), text=tr("voice_transcript", transcript=caption[:3500]))
+                        sent = await self._session_send(bot, completed["session_id"], bot.send_message,
+                            chat_id=self.state.owner_chat(), text=tr("voice_transcript", transcript=caption[:3500]))
                         # A reassignment may have completed while transcription
                         # or Telegram was running; use the persisted recipient.
                         completed = self.state.attachment_for_message(item["telegram_message_id"]) or completed
@@ -3244,7 +3593,7 @@ class Bridge:
         return InlineKeyboardButton(tr("bridge.queue.why"), callback_data=f"queue-why:{session_id}")
 
     def _attachment_keyboard(self, session_id: str, *, dead: bool = False) -> InlineKeyboardMarkup:
-        key = (session_id, dead)
+        key = (session_id, dead, self.state.work_view_enabled())
         cached = self.attachment_keyboards.get(key)
         if cached is not None and cached[0] > time.time():
             return cached[1]
@@ -3255,7 +3604,9 @@ class Bridge:
             (tr("clear_queue"), "attachment_clear"),
         ]:
             token = self.state.create_action(action, {"session_id": session_id}, ttl=30 * 86400)
-            buttons.append([InlineKeyboardButton(label, callback_data=f"action:{token}")])
+            style = "danger" if action == "attachment_clear" else "primary"
+            buttons.append([InlineKeyboardButton(label, callback_data=f"action:{token}",
+                                                 **self._button_style(session_id, style))])
         keyboard = InlineKeyboardMarkup([*buttons, [self._queue_why_button(session_id)]])
         self.attachment_keyboards[key] = (time.time() + 29 * 86400, keyboard)
         return keyboard
@@ -3406,10 +3757,12 @@ class Bridge:
                             # ambiguous Telegram response may already be visible.
                             self.state.set_setting("attachment_stopped_notice_times", json.dumps([*recent, now]))
                             sent_stopped_notice = True
-                        if reply_message is not None:
+                        if reply_message is not None and not self.topics.enabled:
                             sent = await reply_message.reply_text(text, reply_markup=keyboard)
+                            self._record_session_message(batch["session_id"], sent)
                         else:
-                            sent = await bot.send_message(chat_id=chat_id, text=text, reply_markup=keyboard)
+                            sent = await self._session_send(bot, batch["session_id"], bot.send_message,
+                                chat_id=chat_id, text=text, reply_markup=keyboard)
                         message_id = sent.message_id
                     else:
                         await bot.edit_message_text(chat_id=chat_id, message_id=message_id,
@@ -4039,7 +4392,7 @@ class Bridge:
             lines.append(tr("bridge.queue.diagnostic.incoming", count=len(waiting), since=self._queue_age(waiting),
                             reason=reason))
             if action is not None:
-                token = self.state.create_action(f"attachment_diagnostic_{action}", {
+                token = self.state.status_action(f"attachment_diagnostic_{action}", {
                     "session_id": session_id,
                     "head_id": head["id"],
                     "error_id": self._queue_error_id(head),
@@ -4135,6 +4488,7 @@ class Bridge:
                 sent = await update.effective_message.reply_text(
                     page, reply_markup=InlineKeyboardMarkup(buttons),
                 )
+                self._record_session_message(session_id, sent)
                 self.state.remember_route(sent.message_id, session_id)
 
     async def _attachment_action(self, update: Update, action: str, payload: dict[str, object]) -> bool:
@@ -4145,20 +4499,20 @@ class Bridge:
             head = self.state.attachment_queue_head(session_id) or (waiting[0] if waiting else None)
             if head is None or (head["id"], self._queue_error_id(head)) != (
                     payload.get("head_id"), payload.get("error_id")):
-                await self._reply_ephemeral(update, tr("bridge.queue.diagnostic.changed"))
+                await self._reply_ephemeral(update, tr("bridge.queue.diagnostic.changed"), session_id=session_id)
                 return True
             if action == "attachment_diagnostic_probe":
                 if head["status"] == "inserting":
-                    await self._reply_ephemeral(update, tr("bridge.queue.diagnostic.inserting"))
+                    await self._reply_ephemeral(update, tr("bridge.queue.diagnostic.inserting"), session_id=session_id)
                     return True
                 _, correction = self._incoming_queue_reason(head, None)
                 if correction != "probe":
-                    await self._reply_ephemeral(update, tr("bridge.queue.diagnostic.changed"))
+                    await self._reply_ephemeral(update, tr("bridge.queue.diagnostic.changed"), session_id=session_id)
                     return True
                 self.state.release_attachment_retry(session_id, head["id"])
                 self._schedule_attachment_queue(SimpleNamespace(bot=update.get_bot()),
                                                 session_id=session_id, wake=True)
-                await self._reply_ephemeral(update, tr("bridge.queue.diagnostic.probe_started"))
+                await self._reply_ephemeral(update, tr("bridge.queue.diagnostic.probe_started"), session_id=session_id)
                 return True
         if action == "attachment_resolve":
             # No await between the database claim and its resolution. Stale
@@ -4167,13 +4521,13 @@ class Bridge:
                 str(payload.get("delivery_id") or ""), str(payload.get("choice") or ""),
             )
             if target is None:
-                await self._reply_ephemeral(update, tr('bridge.queue.handled'))
+                await self._reply_ephemeral(update, tr('bridge.queue.handled'), session_id=session_id)
                 return True
             bot = update.get_bot()
             self._schedule_attachment_queue(SimpleNamespace(bot=bot), session_id=target)
             await self._sync_delivery_signals(bot)
             await self._update_attachment_summaries(bot)
-            await self._reply_ephemeral(update, tr('bridge.queue.decision_saved'))
+            await self._reply_ephemeral(update, tr('bridge.queue.decision_saved'), session_id=session_id)
             return True
         if action in {"attachment_clear", "attachment_diagnostic_clear"}:
             if action == "attachment_clear":
@@ -4182,7 +4536,7 @@ class Bridge:
                 original = set(payload["item_ids"])
                 waiting = [item for item in waiting if item["id"] in original]
             if not waiting:
-                await self._reply_ephemeral(update, tr('bridge.queue.already_empty'))
+                await self._reply_ephemeral(update, tr('bridge.queue.already_empty'), session_id=session_id)
                 return True
             # Freeze the confirmation boundary before Telegram I/O. Later uploads
             # must not join a delivery containing rows this confirmation removes.
@@ -4191,17 +4545,19 @@ class Bridge:
             token = self.state.create_action("attachment_clear_confirm", {
                 "session_id": session_id, "item_ids": [item["id"] for item in waiting],
             }, group_id=group_id)
-            cancel = self.state.create_action("attachment_clear_cancel", {}, group_id=group_id)
-            await message.reply_text(
+            cancel = self.state.create_action("attachment_clear_cancel", {"session_id": session_id}, group_id=group_id)
+            await self._session_reply(update, session_id,
                 tr('bridge.queue.clear_confirm', waiting=len(waiting)),
                 reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton(tr('bridge.queue.clear_button'), callback_data=f"action:{token}"),
-                    InlineKeyboardButton(tr('bridge.action.cancel'), callback_data=f"action:{cancel}"),
+                    InlineKeyboardButton(tr('bridge.queue.clear_button'), callback_data=f"action:{token}",
+                        **self._button_style(session_id, "danger")),
+                    InlineKeyboardButton(tr('bridge.action.cancel'), callback_data=f"action:{cancel}",
+                        **self._button_style(session_id, "danger")),
                 ]]),
             )
             return True
         if action == "attachment_clear_cancel":
-            await self._reply_ephemeral(update, tr('bridge.queue.saved'))
+            await self._reply_ephemeral(update, tr('bridge.queue.saved'), session_id=session_id)
             return True
         bot = update.get_bot()
         if action == "attachment_clear_confirm":
@@ -4209,26 +4565,26 @@ class Bridge:
                 self.state.clear_attachments(session_id, item_ids=[int(value) for value in payload.get("item_ids", [])])
             await self._sync_delivery_signals(bot)
             await self._update_attachment_summaries(bot)
-            await self._reply_ephemeral(update, tr('bridge.queue.cleared'))
+            await self._reply_ephemeral(update, tr('bridge.queue.cleared'), session_id=session_id)
             return True
         if self.muted():
-            await message.reply_text(tr('bridge.queue.paused_saved'))
+            await self._session_reply(update, session_id, tr('bridge.queue.paused_saved'))
             return False
         if action == "attachment_auto_mode_not_now":
             if not re.fullmatch(r"s-[A-Za-z0-9._-]+", session_id):
-                await message.reply_text(tr('bridge.session.invalid'))
+                await self._session_reply(update, session_id, tr('bridge.session.invalid'))
                 return False
             try:
                 # starling owns the terminal lock and revalidates every key against
                 # a fresh full screen; a stale Telegram card grants no keys.
                 await self.starling.auto_mode_not_now(session_id)
             except (StarlingError, OSError) as exc:
-                await message.reply_text(tr('bridge.modal.close_failed', exc=exc))
+                await self._session_reply(update, session_id, tr('bridge.modal.close_failed', exc=exc))
                 return False
         if action == "attachment_reassign":
             target = self.state.active_session()
             if not target or target == session_id:
-                await message.reply_text(tr('bridge.queue.pick_other'))
+                await self._session_reply(update, session_id, tr('bridge.queue.pick_other'))
                 return False
             # Both locks are ordered to avoid opposite transfers deadlocking.
             first, second = sorted([session_id, target])
@@ -4236,14 +4592,14 @@ class Bridge:
                 old = await self._inspect_attachment_session(session_id) if session_id else {}
                 info = await self.starling.inspect(target)
                 if not info.get("active"):
-                    await message.reply_text(tr('bridge.queue.pick_live'))
+                    await self._session_reply(update, session_id, tr('bridge.queue.pick_live'))
                     return False
                 # Question decisions and their Telegram receipts use a separate
                 # worker lock. Never move an answer while it is being applied.
                 # Recheck after all awaits; no worker can start between this
                 # check and the synchronous reassignment below.
                 if self.question_input_locks[session_id].locked():
-                    await message.reply_text(tr('bridge.queue.wait_answer'))
+                    await self._session_reply(update, session_id, tr('bridge.queue.wait_answer'))
                     return False
                 waiting = []
                 for item in self.state.attachment_items(session_id=session_id):
@@ -4261,14 +4617,14 @@ class Bridge:
                     or (item["status"] == "failed" and item["question_route"])
                     for item in waiting)
                 if old.get("active") and not held:
-                    await message.reply_text(tr('bridge.queue.source_live'))
+                    await self._session_reply(update, session_id, tr('bridge.queue.source_live'))
                     return False
                 retained = self.state.reassign_attachments(session_id, target, title=str(info.get("title") or target))
             if retained:
                 controls = ", ".join(dict.fromkeys(
                     str(item["label"]) for item in waiting if item["kind"] == "control"
                 ))
-                await message.reply_text(
+                await self._session_reply(update, session_id,
                     tr(
                         'bridge.queue.retained_controls',
                         retained=retained,
@@ -4350,26 +4706,26 @@ class Bridge:
             else tr('bridge.inbox.send_mode')
         )
         folder_line = str(folder) if folder is not None else tr('bridge.inbox.no_batch')
-        await update.effective_message.reply_text(
+        await self._session_reply(update, session_id,
             tr('bridge.inbox.overview', folder_line=folder_line, count=count, mode=mode),
             reply_markup=self._inbox_keyboard(session_id),
         )
 
     async def _inbox_send(self, update: Update, session_id: str) -> None:
         if self.state.pending_question() is not None:
-            await update.effective_message.reply_text(
+            await self._session_reply(update, session_id,
                 tr('bridge.inbox.answer_first')
             )
             return
         folder = self._drop_inbox(session_id)
         count = self._inbox_count(session_id)
         if folder is None:
-            await update.effective_message.reply_text(
+            await self._session_reply(update, session_id,
                 tr('bridge.inbox.start_first')
             )
             return
         if count == 0:
-            await update.effective_message.reply_text(
+            await self._session_reply(update, session_id,
                 tr('bridge.inbox.empty_folder', folder=folder)
             )
             return
@@ -4378,6 +4734,7 @@ class Bridge:
             session_id,
             str(folder),
             ack_label=tr('bridge.inbox.file_count', count=count),
+            switch_active=self._topic_target(update) is None,
         )
 
     async def inbox(
@@ -4435,7 +4792,7 @@ class Bridge:
                 update.effective_chat.id,
                 path,
                 filename=path.name,
-                caption=path.name,
+                caption=path.name, session_id=session_id,
             )
             self.state.remember_route(sent.message_id, session_id)
         except (StarlingError, OSError, TelegramError) as exc:
@@ -4469,7 +4826,7 @@ class Bridge:
         projects = self._projects()
         path = projects.get(project)
         if path is None:
-            await update.effective_message.reply_text(
+            await self._reply_general(update,
                 tr('bridge.project.missing', project=project)
             )
             return
@@ -4509,18 +4866,20 @@ class Bridge:
             if not ready.get("active"):
                 raise StarlingError(tr('bridge.session.start_interrupted', session_id=session_id))
             self._cache_live_sessions([*self.active_sessions_cache, ready])
-            self.state.set_active_session(session_id)
+            if not self._topic_target(update):
+                self.state.set_active_session(session_id)
             self._remember_session_info(ready)
             self._subscribe_live(ready)
             await self._reply_session(
                 update, session_id, tr('bridge.session.ready', generated_title=generated_title)
             )
         except (StarlingError, OSError) as exc:
-            await update.effective_message.reply_text(tr('bridge.session.start_failed', exc=exc))
+            await self._reply_general(update, tr('bridge.session.start_failed', exc=exc))
 
     async def _run_action(
         self, update: Update, action: str, payload: dict[str, object]
     ) -> bool | None:
+        action_session = str(payload.get("session_id") or payload.get("starling_id") or "")
         if action.startswith("attachment_"):
             return await self._attachment_action(update, action, payload)
         if action in {"tui_choose", "tui_choose_confirm", "tui_choose_decline"}:
@@ -4529,7 +4888,7 @@ class Bridge:
             session_id = str(payload.get("session_id") or "")
             mode = str(payload.get("mode") or "")
             if not session_id:
-                await self._reply_ephemeral(update, tr('bridge.session.deselected'))
+                await self._reply_ephemeral(update, tr('bridge.session.deselected'), session_id=action_session)
                 return
             if mode == "on":
                 self._set_inbox_only(session_id, True)
@@ -4554,7 +4913,7 @@ class Bridge:
             project = str(payload.get("project") or "")
             projects = self._projects()
             if project not in projects:
-                await update.effective_message.reply_text(
+                await self._session_reply(update, action_session,
                     tr('bridge.project.folder_gone', project=project)
                 )
                 return
@@ -4580,7 +4939,7 @@ class Bridge:
                     resume_uuid=resume_uuid,
                 )
                 return
-            await update.effective_message.reply_text(
+            await self._session_reply(update, action_session,
                 tr('bridge.session.transcript_gone')
             )
             return
@@ -4601,6 +4960,8 @@ class Bridge:
                 resume_uuid=str(payload.get("uuid") or ""),
             )
             return
+        if action == "stop_cancel":
+            return True
         if action == "stop":
             session_id = str(payload.get("session_id") or "")
             try:
@@ -4622,7 +4983,7 @@ class Bridge:
                 not re.fullmatch(r"s-[A-Za-z0-9._-]+", session_id)
                 or key not in TUI_KEY_LABELS
             ):
-                await update.effective_message.reply_text(
+                await self._session_reply(update, action_session,
                     tr('bridge.control.invalid_key')
                 )
                 return False
@@ -4657,13 +5018,13 @@ class Bridge:
             value = str(payload.get("value") or "")
             session_id = str(payload.get("session_id") or "")
             if kind not in {"model", "effort"} or not session_id:
-                await update.effective_message.reply_text(tr('bridge.control.invalid_command'))
+                await self._session_reply(update, action_session, tr('bridge.control.invalid_command'))
                 return
             if kind == "model" and not MODEL_RE.fullmatch(value):
-                await update.effective_message.reply_text(tr('bridge.model.invalid'))
+                await self._session_reply(update, action_session, tr('bridge.model.invalid'))
                 return
             if kind == "effort" and value not in EFFORT_LEVELS:
-                await update.effective_message.reply_text(tr('bridge.effort.invalid'))
+                await self._session_reply(update, action_session, tr('bridge.effort.invalid'))
                 return
             await self._queue_control_command(
                 update, kind, value, session_id=session_id
@@ -4679,7 +5040,7 @@ class Bridge:
                 "new",
                 "cancel",
             }:
-                await update.effective_message.reply_text(
+                await self._session_reply(update, action_session,
                     tr('bridge.resume.invalid')
                 )
                 return
@@ -4692,7 +5053,7 @@ class Bridge:
                 # The action token is single-use.  Allow the watcher to issue
                 # a fresh, newly-bound card if the exact modal is still there.
                 self.state.set_setting(f"tui_alert:{session_id}", "")
-                await update.effective_message.reply_text(
+                await self._session_reply(update, action_session,
                     tr('bridge.resume.apply_failed', exc=exc)
                 )
                 return
@@ -4709,19 +5070,19 @@ class Bridge:
             get_bot = getattr(update, "get_bot", None)
             if choice != "cancel" and callable(get_bot):
                 self._schedule_attachment_queue(SimpleNamespace(bot=get_bot()), session_id=session_id, wake=True)
-            await update.effective_message.reply_text(message)
+            await self._session_reply(update, action_session, message)
             return
         if action == "focus_composer":
             session_id = str(payload.get("session_id") or "")
             if not re.fullmatch(r"s-[A-Za-z0-9._-]+", session_id):
-                await update.effective_message.reply_text(tr('bridge.session.invalid'))
+                await self._session_reply(update, action_session, tr('bridge.session.invalid'))
                 return
             try:
                 await self.starling.focus_composer(session_id)
             except StarlingError as exc:
                 self.state.set_setting(f"tui_alert:{session_id}", "")
                 self.tui_gate_requested.add(session_id)
-                await update.effective_message.reply_text(tr('bridge.control.cursor_failed', exc=exc))
+                await self._session_reply(update, action_session, tr('bridge.control.cursor_failed', exc=exc))
                 return
             self.state.set_setting(f"tui_alert:{session_id}", "")
             self.state.retry_attachments(session_id)
@@ -4729,7 +5090,7 @@ class Bridge:
             if callable(get_bot):
                 self._schedule_attachment_queue(SimpleNamespace(bot=get_bot()), session_id=session_id,
                                                 force=True, wake=True)
-            await update.effective_message.reply_text(tr('bridge.control.cursor_restored'))
+            await self._session_reply(update, action_session, tr('bridge.control.cursor_restored'))
             return
         if action == "model_switch_choice":
             session_id = str(payload.get("session_id") or "")
@@ -4740,7 +5101,7 @@ class Bridge:
                 or choice not in {"yes", "no"}
                 or not MODEL_SWITCH_TARGET_RE.fullmatch(expected_target)
             ):
-                await update.effective_message.reply_text(
+                await self._session_reply(update, action_session,
                     tr('bridge.model.invalid_choice')
                 )
                 return
@@ -4796,7 +5157,7 @@ class Bridge:
                     if choice == "no":
                         if helper_error is not None:
                             raise helper_error
-                        await update.effective_message.reply_text(
+                        await self._session_reply(update, action_session,
                             tr('bridge.model.cancelled')
                         )
                         return
@@ -4872,19 +5233,19 @@ class Bridge:
                 # stale/racing callback, let the watcher bind a fresh card.
                 self.state.set_setting(f"tui_alert:{session_id}", "")
                 detail = str(exc)
-                await update.effective_message.reply_text(
+                await self._session_reply(update, action_session,
                     detail if tr('bridge.audit.unknown_marker') in detail.casefold()
                     else tr('bridge.model.confirm_failed', detail=detail)
                 )
                 return
-            await update.effective_message.reply_text(result)
+            await self._session_reply(update, action_session, result)
             return
         if action == "history":
             session_id = str(payload.get("session_id") or "")
             page = int(payload.get("page") or 0)
             full = bool(payload.get("full"))
             if not session_id or page < 0 or page > 10000:
-                await update.effective_message.reply_text(tr('bridge.history.invalid_page'))
+                await self._session_reply(update, action_session, tr('bridge.history.invalid_page'))
                 return
             await self._show_history(update, session_id, page=page, full=full)
             return
@@ -4900,7 +5261,7 @@ class Bridge:
                 and time.time() <= expires_at + self.LATE_RETRY_SECONDS
             )
             if time.time() > expires_at and not late_retry:
-                await update.effective_message.reply_text(
+                await self._session_reply(update, action_session,
                     tr('bridge.permission.expired')
                 )
                 return False
@@ -4921,7 +5282,7 @@ class Bridge:
                         if receipt.get("status") != "published":
                             break
                 if decision == "allow" and receipt.get("granted") is not True:
-                    await update.effective_message.reply_text(
+                    await self._session_reply(update, action_session,
                         tr('bridge.permission.retry_after_window') if event_name == "PermissionDenied"
                         else tr('bridge.permission.request_again')
                     )
@@ -4934,17 +5295,17 @@ class Bridge:
                         accepted = (
                             tr('bridge.permission.retry_queued') if told else tr('bridge.permission.prompt_failed')
                         )
-                    notice = await update.effective_message.reply_text(accepted)
+                    notice = await self._session_reply(update, action_session, accepted)
                     self._mark_dismissable(update, notice)
                 else:
                     await self._reply_ephemeral(update,
                         tr('bridge.permission.denied') if won else
-                        tr('bridge.permission.already_answered')
+                        tr('bridge.permission.already_answered'), session_id=action_session
                     )
                     self._mark_dismissable(update)
                 return True
             except (OSError, ValueError) as exc:
-                await update.effective_message.reply_text(tr('bridge.permission.decision_failed', exc=exc))
+                await self._session_reply(update, action_session, tr('bridge.permission.decision_failed', exc=exc))
                 return False
         if action in {
             "question_answer", "question_custom", "question_cancel",
@@ -4953,7 +5314,7 @@ class Bridge:
             current = self._current_question(payload)
             if current is None:
                 await self._reply_ephemeral(update,
-                    tr('bridge.question.outdated')
+                    tr('bridge.question.outdated'), session_id=action_session
                 )
                 return True
             payload = {**current, "answer": payload.get("answer")}
@@ -4964,7 +5325,7 @@ class Bridge:
         if action == "question_custom":
             self.state.set_pending_question(payload)
             title = str(payload.get("title") or payload.get("session_id") or BRIDGE_NAME)
-            sent = await update.effective_message.reply_text(
+            sent = await self._session_reply(update, action_session,
                 tr('bridge.question.text_prompt', title=title)
             )
             if sent is not None:
@@ -4975,7 +5336,7 @@ class Bridge:
         if action == "elicitation_reply":
             self.state.set_pending_question(payload)
             title = str(payload.get("title") or payload.get("session_id") or BRIDGE_NAME)
-            sent = await update.effective_message.reply_text(
+            sent = await self._session_reply(update, action_session,
                 tr('bridge.question.json_prompt', title=title)
             )
             if sent is not None:
@@ -4983,7 +5344,7 @@ class Bridge:
             return
         if action == "elicitation_cancel":
             return await self._finish_elicitation(update, payload, allow=False)
-        await self._reply_ephemeral(update, tr('bridge.action.unknown'))
+        await self._reply_ephemeral(update, tr('bridge.action.unknown'), session_id=action_session)
 
     @staticmethod
     def _hook_text(text: str) -> str:
@@ -5020,6 +5381,7 @@ class Bridge:
         self, payload: dict[str, object]
     ) -> tuple[str, InlineKeyboardMarkup]:
         questions = payload.get("questions") or []
+        session_id = str(payload.get("session_id") or "")
         index = int(payload.get("index") or 0)
         if not isinstance(questions, list) or index >= len(questions):
             raise ValueError(tr('bridge.question.invalid_payload'))
@@ -5045,7 +5407,8 @@ class Bridge:
                     "question_answer", action_payload, ttl=330, group_id=group_id
                 )
                 rows.append(
-                    [InlineKeyboardButton(label[:50], callback_data=f"action:{token}")]
+                    [InlineKeyboardButton(label[:50], callback_data=f"action:{token}",
+                                          **self._button_style(session_id, self._choice_style(label)))]
                 )
         custom_token = self.state.create_action(
             "question_custom", payload, ttl=330, group_id=group_id
@@ -5056,9 +5419,11 @@ class Bridge:
         rows.append(
             [
                 InlineKeyboardButton(
-                    tr('bridge.question.text_button'), callback_data=f"action:{custom_token}"
+                    tr('bridge.question.text_button'), callback_data=f"action:{custom_token}",
+                        **self._button_style(session_id, "primary")
                 ),
-                InlineKeyboardButton(tr('bridge.action.cancel'), callback_data=f"action:{cancel_token}"),
+                InlineKeyboardButton(tr('bridge.action.cancel'), callback_data=f"action:{cancel_token}",
+                    **self._button_style(session_id, "danger")),
             ]
         )
         if question.get("multiSelect"):
@@ -5103,7 +5468,7 @@ class Bridge:
             try:
                 text, keyboard = self._question_view(payload)
                 sent = await self._send_background_message(application.bot, _mode="immediate",
-                    chat_id=self.state.owner_chat(), text=text, reply_markup=keyboard,
+                    _session_id=str(payload.get("session_id") or ""), chat_id=self.state.owner_chat(), text=text, reply_markup=keyboard,
                 )
                 self._remember_question_route(sent.message_id, payload)
                 self._question_card_sent(payload)
@@ -5205,19 +5570,20 @@ class Bridge:
     async def _advance_question(
         self, update: Update, payload: dict[str, object], answer: str
     ) -> bool:
+        reply_session_id = str(payload.get("session_id") or payload.get("starling_id") or "")
         current = self._current_question(payload)
         if current is None:
-            await self._reply_ephemeral(update, tr('bridge.question.expired'))
+            await self._reply_ephemeral(update, tr('bridge.question.expired'), session_id=str(payload.get("session_id") or ""))
             return True
         payload = current
         questions = payload.get("questions") or []
         index = int(payload.get("index") or 0)
         if not isinstance(questions, list) or index >= len(questions) or not answer:
-            await update.effective_message.reply_text(tr('bridge.question.unrecognized'))
+            await self._session_reply(update, reply_session_id, tr('bridge.question.unrecognized'))
             return False
         question = questions[index]
         if not isinstance(question, dict):
-            await update.effective_message.reply_text(tr('bridge.question.invalid'))
+            await self._session_reply(update, reply_session_id, tr('bridge.question.invalid'))
             return False
         answers = payload.get("answers") or {}
         if not isinstance(answers, dict):
@@ -5238,7 +5604,7 @@ class Bridge:
         self.state.set_pending_question(next_payload, activate=activate, input_id=input_id)
         self.state.invalidate_action_group(str(payload.get("_action_group") or ""))
         self._stage_tmux_question(next_payload)
-        sent = await update.effective_message.reply_text(text, reply_markup=keyboard)
+        sent = await self._session_reply(update, reply_session_id, text, reply_markup=keyboard)
         if sent is not None:
             self._remember_question_route(sent.message_id, next_payload)
             self._question_card_sent(next_payload)
@@ -5247,6 +5613,7 @@ class Bridge:
     async def _finish_question(
         self, update: Update, payload: dict[str, object], *, allow: bool
     ) -> bool:
+        reply_session_id = str(payload.get("session_id") or payload.get("starling_id") or "")
         event_id = str(payload.get("event_id") or "")
         try:
             won = write_decision(
@@ -5259,7 +5626,7 @@ class Bridge:
             self.state.invalidate_action_group(str(payload.get("_action_group") or ""))
             self.state.clear_pending_question(str(payload.get("event_id") or ""))
             (self.config.questions_dir / f"{event_id}.json").unlink(missing_ok=True)
-            await update.effective_message.reply_text(
+            await self._session_reply(update, reply_session_id,
                 (tr('bridge.question.answered') if allow else tr('bridge.question.cancelled'))
                 if won
                 else tr('bridge.question.answered_tmux')
@@ -5268,7 +5635,7 @@ class Bridge:
             if getattr(update, "_quiet_errors", False):
                 logger.warning("Question decision retry deferred: %s", exc)
             else:
-                await update.effective_message.reply_text(tr('bridge.question.send_failed', exc=exc))
+                await self._session_reply(update, reply_session_id, tr('bridge.question.send_failed', exc=exc))
             return False
         return True
 
@@ -5277,8 +5644,9 @@ class Bridge:
         if not self.allowed(update):
             return
         if not self._pending_text_questions():
-            session_id = self._reply_target(update) or self.state.active_session()
+            session_id = self._reply_target(update) or self._topic_target(update) or self.state.active_session()
             if session_id and self.state.has_pending_attachments(session_id):
+                self.work_cards.record_owner_message(session_id)
                 await self._attachment_action(update, "attachment_clear", {"session_id": session_id})
                 return
             await update.effective_message.reply_text(tr('bridge.question.none'))
@@ -5297,6 +5665,7 @@ class Bridge:
         if route["kind"] != "question":
             await update.effective_message.reply_text(tr('bridge.question.none_session'))
             return
+        self.work_cards.record_owner_message(route["payload"]["session_id"])
         pending = self._current_question(route["payload"])
         if pending is None:
             await update.effective_message.reply_text(tr('bridge.question.none_card'))
@@ -5314,9 +5683,10 @@ class Bridge:
         allow: bool,
         content: dict[str, object] | None = None,
     ) -> bool:
+        reply_session_id = str(payload.get("session_id") or payload.get("starling_id") or "")
         if time.time() > float(payload.get("expires_at") or 0):
             self.state.clear_pending_question(str(payload.get("event_id") or ""))
-            await update.effective_message.reply_text(tr('bridge.mcp.expired'))
+            await self._session_reply(update, reply_session_id, tr('bridge.mcp.expired'))
             return True
         try:
             won = write_decision(
@@ -5330,7 +5700,7 @@ class Bridge:
             self.state.clear_pending_question(str(payload.get("event_id") or ""))
             event_id = str(payload.get("event_id") or "")
             (self.config.questions_dir / f"{event_id}.json").unlink(missing_ok=True)
-            await update.effective_message.reply_text(
+            await self._session_reply(update, reply_session_id,
                 (tr('bridge.mcp.answered') if allow else tr('bridge.mcp.denied'))
                 if won
                 else tr('bridge.mcp.answered_elsewhere')
@@ -5339,9 +5709,97 @@ class Bridge:
             if getattr(update, "_quiet_errors", False):
                 logger.warning("MCP decision retry deferred: %s", exc)
             else:
-                await update.effective_message.reply_text(tr('bridge.mcp.send_failed', exc=exc))
+                await self._session_reply(update, reply_session_id, tr('bridge.mcp.send_failed', exc=exc))
             return False
         return True
+
+    async def display_recovery(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.allowed(update):
+            return
+        args = context.args or []
+        mode = self.state.get_setting("display_recovery") or "off"
+        if args in (["on"], ["off"]) and args[0] != mode:
+            self.state.set_setting("display_recovery", args[0])
+            self.state.set_setting("display_discard_before", str(time.time()))
+        await self._reply_general(update, self._display_status())
+
+    def _display_status(self) -> str:
+        mode = self.state.get_setting("display_recovery") or "off"
+        return tr("bridge.display.status", mode=mode,
+                  count=self.state.get_setting("display_mismatches") or "0")
+
+    def _settings_keyboard(self) -> InlineKeyboardMarkup:
+        rows = []
+        for key, enabled in (("live", self.state.work_view_enabled()),
+                             ("topics", self.topics.enabled),
+                             ("sidebar", self.topics.enabled and self.topics.sidebar),
+                             ("keyboard", self.state.session_keyboard_enabled())):
+            prefix = "✅" if enabled else "⬜"
+            action = f"{key}:{int(not enabled)}"
+            if key == "sidebar" and not self.topics.enabled:
+                prefix += " 🔒"
+                action = "unavailable"
+            rows.append([InlineKeyboardButton(f"{prefix} {tr('bridge.settings.' + key)}",
+                                              callback_data="settings:" + action)])
+        return InlineKeyboardMarkup(rows)
+
+    async def _cloud_settings_request(self, method: str, data: dict) -> Any:
+        # The local Bot API may predate setMySettings and its getMe fields.
+        url = f"{CLOUD_BOT_API_ORIGIN}/bot{self.config.telegram_bot_token}/{method}"
+        response = await self.outbound.call(self._rich_client().post, url, json=data)
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or payload.get("ok") is not True:
+            raise ValueError("Telegram settings request failed")
+        return payload.get("result")
+
+    async def settings(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.allowed(update):
+            return
+        self.remember_chat(update)
+        try:
+            await self.topics.cloud_settings(self._cloud_settings_request)
+            text = tr("bridge.settings.title")
+        except Exception:
+            text = tr("bridge.settings.cloud_error")
+        await update.effective_message.reply_text(text, reply_markup=self._settings_keyboard())
+
+    async def _settings_callback(self, update: Update, action: str) -> None:
+        query = update.callback_query
+        key, _, value = action.partition(":")
+        enabled = value == "1"
+        async with self.session_locks["settings"]:
+            # Older messages have no explicit target. Refresh their buttons safely.
+            if value in {"0", "1"}:
+                if key == "live" and enabled != self.state.work_view_enabled():
+                    self.state.set_work_view(enabled)
+                elif key == "keyboard" and enabled != self.state.session_keyboard_enabled():
+                    self.state.set_setting("session_keyboard_enabled", value)
+                    await self._sync_session_keyboard(update.effective_message.get_bot())
+                elif ((key == "topics" and enabled != self.topics.enabled)
+                      or (key == "sidebar" and self.topics.enabled and enabled != self.topics.sidebar)):
+                    field = "has_topics_enabled" if key == "topics" else "has_topic_sidebar"
+                    changes = {field: enabled, "allows_users_to_create_topics": False}
+                    try:
+                        await self.topics.cloud_settings(self._cloud_settings_request, changes)
+                    except Exception:
+                        await self._answer_callback(query, tr("bridge.settings.cloud_error"))
+                        return
+            await self._answer_callback(query)
+            await self._edit_callback(query, tr("bridge.settings.title"), self._settings_keyboard())
+
+    async def work_view(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.allowed(update):
+            return
+        self.remember_chat(update)
+        args = [arg.lower() for arg in context.args or ()]
+        if args not in ([], ["on"], ["off"]):
+            await update.effective_message.reply_text(tr("bridge.work_view.usage"))
+            return
+        enabled = args == ["on"] if args else not self.state.work_view_enabled()
+        self.state.set_work_view(enabled)
+        await update.effective_message.reply_text(tr("bridge.work_view.all_on" if enabled
+                                                    else "bridge.work_view.all_off"))
 
     async def status(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         del context
@@ -5350,9 +5808,10 @@ class Bridge:
         self.remember_chat(update)
         selected = self.state.active_session()
         # Keep a stopped recipient visible while it still owns a queue.
-        if (selected and not getattr(update.effective_message, "reply_to_message", None)
+        if (selected and not self._topic_target(update) and not _user_reply(update.effective_message)
                 and self._attachment_waiting(selected)):
             session_id = selected
+            self.work_cards.record_owner_message(session_id)
         else:
             session_id = await self._resolve_target(update)
         if not session_id:
@@ -5365,11 +5824,16 @@ class Bridge:
             info = None
         else:
             overview = self._status_overview(session_id, info)
+        sessions = {str(row["id"]): row for row in self.active_sessions_cache if row.get("id")}
+        if info:
+            sessions[session_id] = {**info, "id": session_id}
+        for sid, row in sessions.items():
+            icon, status = self._activity_label(row)
+            overview += f"\n{icon} {row.get('title') or sid} · {status}"
         text, keyboard = self._queue_diagnostic(session_id, info)
-        if text == tr("bridge.queue.diagnostic.empty"):
-            await self._reply_session(update, session_id, overview)
-        else:
-            await self._reply_session(update, session_id, f"{overview}\n\n{text}", reply_markup=keyboard)
+        if text != tr("bridge.queue.diagnostic.empty"):
+            overview += f"\n\n{text}"
+        await self._reply_session(update, session_id, overview, reply_markup=keyboard)
 
     def _status_overview(self, session_id: str, info: dict) -> str:
         claude = info.get("claude") or {}
@@ -5675,11 +6139,21 @@ class Bridge:
         expected_kind: str,
         expected_value: str,
         session_id: str,
+        *,
+        sent_at: float | None = None,
     ) -> tuple[str, str]:
         if path is None:
             raise StarlingError(tr('bridge.audit.no_transcript'))
-        deadline = time.monotonic() + 5.0
+        # 07.12: Claude Code writes the /compact record only after compaction
+        # ends, so a 5 s wait told the owner "outcome unknown" next to a live
+        # compaction card. A PreCompact hook fired after the send proves the
+        # command was taken; wait a little longer for it, still bounded.
+        proves_start = expected_kind == "compact" and sent_at is not None
+        deadline = time.monotonic() + (30.0 if proves_start else 5.0)
         while time.monotonic() < deadline:
+            if proves_start and self._compact_started_since(session_id, sent_at):
+                logger.info("Telegram control audit: /compact in %s proven by PreCompact", session_id)
+                return (expected_kind, expected_value.strip())
             try:
                 actual = await asyncio.to_thread(
                     self._control_from_transcript, path, offset
@@ -5736,7 +6210,7 @@ class Bridge:
         message = update.effective_message
         for item in self.state.deliveries(session_id):
             if item["status"] == "unknown":
-                await message.reply_text(
+                await self._session_reply(update, session_id,
                     _unknown_delivery_text(item["payload"]),
                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
                         tr('bridge.history.show_again'), callback_data=f"delivery:{item['id']}"
@@ -5745,12 +6219,12 @@ class Bridge:
         try:
             info = await self.starling.inspect(session_id)
         except StarlingError as exc:
-            await message.reply_text(tr('bridge.history.open_failed', exc=exc))
+            await self._session_reply(update, session_id, tr('bridge.history.open_failed', exc=exc))
             return
         title = str(info.get("title") or session_id)
         transcript = self._transcript_for_info(info)
         if transcript is None:
-            await message.reply_text(
+            await self._session_reply(update, session_id,
                 tr('bridge.history.transcript_missing', title=title)
             )
             return
@@ -5833,7 +6307,7 @@ class Bridge:
                         )
                     ]
                 )
-        controls = await message.reply_text(
+        controls = await self._session_reply(update, session_id,
             tr('bridge.history.controls'), reply_markup=InlineKeyboardMarkup(rows)
         )
         self.state.remember_route(controls.message_id, session_id)
@@ -5914,12 +6388,12 @@ class Bridge:
 
     async def _control_picker(self, update: Update, kind: str, *, session_id: str | None = None) -> None:
         if not session_id:
-            await update.effective_message.reply_text(tr('bridge.session.select_first'))
+            await self._session_reply(update, session_id, tr('bridge.session.select_first'))
             return
         try:
             info = await self.starling.inspect(session_id)
         except StarlingError as exc:
-            await update.effective_message.reply_text(tr('bridge.session.error', exc=exc))
+            await self._session_reply(update, session_id, tr('bridge.session.error', exc=exc))
             return
         snapshot = self._snapshot_for_info(info)
         if kind == "model":
@@ -5947,7 +6421,7 @@ class Bridge:
                     InlineKeyboardButton(value, callback_data=f"action:{token}")
                 )
             rows.append(row)
-        await update.effective_message.reply_text(
+        await self._session_reply(update, session_id,
             prompt, reply_markup=InlineKeyboardMarkup(rows)
         )
 
@@ -5984,7 +6458,8 @@ class Bridge:
                 ttl=300,
                 group_id=group_id,
             )
-            return InlineKeyboardButton(label[:60], callback_data=f"action:{token}")
+            return InlineKeyboardButton(label[:60], callback_data=f"action:{token}",
+                                        **self._button_style(session_id, "success" if choice == "yes" else "danger"))
 
         return InlineKeyboardMarkup(
             [
@@ -6044,7 +6519,7 @@ class Bridge:
         if previous_capture is not None:
             payload["previous_capture"] = previous_capture
         try:
-            await update.effective_message.reply_text(
+            await self._session_reply(update, session_id,
                 (
                     tr('bridge.model.confirm_card', title=title, target=target)
                 ),
@@ -6121,6 +6596,7 @@ class Bridge:
             json.dumps({"kind": kind, "value": value, "command": command}),
             None if getattr(update, "callback_query", None) is not None else getattr(message, "message_id", None),
             file_id=None, kind="control", title=title,
+            input_in_session_topic=self._topic_target(update) == target,
         )
         if item is None:
             await message.reply_text(tr('bridge.control.already_accepted'))
@@ -6144,12 +6620,12 @@ class Bridge:
         notifications = []
 
         async def direct_reply(text: str, **kwargs: Any) -> Any:
-            return await bot.send_message(chat_id=chat_id, text=text, **kwargs)
+            return await self._session_send(bot, delivery["session_id"], bot.send_message, chat_id=chat_id, text=text, **kwargs)
 
         async def reply_text(text: str, **kwargs: Any) -> None:
             # Result and model-choice notices run only after the journal closes.
             async def notify() -> None:
-                await bot.send_message(chat_id=chat_id, text=text, **kwargs)
+                await self._session_send(bot, delivery["session_id"], bot.send_message, chat_id=chat_id, text=text, **kwargs)
             notifications.append(notify)
 
         update = SimpleNamespace(
@@ -6195,7 +6671,7 @@ class Bridge:
                 logger.warning("Control /%s in %s submitted but not confirmed: %s",
                                control_kind, delivery["session_id"], detail)
                 self.state.finish_attachment_delivery(delivery["id"], session_id=delivery["session_id"])
-                notifications.append(lambda: bot.send_message(chat_id=chat_id, text=(
+                notifications.append(lambda: self._session_send(bot, delivery["session_id"], bot.send_message, chat_id=chat_id, text=(
                     tr('bridge.control.unconfirmed_notice', control_kind=control_kind, detail=detail))))
             else:
                 self.state.finish_attachment_delivery(
@@ -6221,7 +6697,7 @@ class Bridge:
     ) -> bool:
         target = session_id or await self._resolve_target(update)
         if not target:
-            await update.effective_message.reply_text(tr('bridge.session.select_first'))
+            await self._session_reply(update, target, tr('bridge.session.select_first'))
             return False
         try:
             async with AsyncExitStack() as locks:
@@ -6295,7 +6771,8 @@ class Bridge:
                     update._control_submitted = True
                     if kind == "compact":
                         await self._verify_submitted_control(
-                            transcript, transcript_offset, kind, value, target
+                            transcript, transcript_offset, kind, value, target,
+                            sent_at=sent_at,
                         )
                 except (StarlingError, OSError):
                     # Once Enter was sent, /compact may be executing even if
@@ -6375,7 +6852,7 @@ class Bridge:
                 )
                 if not busy and not audited:
                     raise StarlingError(tr('bridge.audit.no_command'))
-            await update.effective_message.reply_text(result)
+            await self._session_reply(update, target, result)
             return True
         except (StarlingError, OSError) as exc:
             detail = str(exc)
@@ -6401,7 +6878,7 @@ class Bridge:
                 return False
             if not getattr(update, "_quiet_errors", False):
                 try:
-                    await update.effective_message.reply_text(
+                    await self._session_reply(update, target,
                         detail if tr('bridge.audit.unknown_marker') in detail.casefold()
                         else tr('bridge.control.confirm_failed', kind=kind, detail=detail)
                     )
@@ -6455,6 +6932,14 @@ class Bridge:
                 "working…",
             )
         )
+
+    def _compact_started_since(self, session_id: str, sent_at: float) -> bool:
+        """A PreCompact hook arrived for this session after the given send."""
+        try:
+            started = float(self.state.get_setting(f"compact_started:{session_id}") or "0")
+        except ValueError:
+            return False
+        return started > 0 and started >= sent_at - 1.0
 
     def _compact_in_progress(self, session_id: str) -> bool:
         raw = self.state.get_setting(f"compact_pending:{session_id}")
@@ -6937,6 +7422,53 @@ class Bridge:
                 return stripped[:500]
         return tr('bridge.model.unavailable')
 
+    async def _display_health(self, sessions: list[dict]) -> str:
+        parsed = await asyncio.to_thread(parser_self_check)
+        lines = [tr("bridge.display.parser_ok" if parsed else "bridge.display.parser_failed")]
+        owners = {str(item["id"]): item for item in sessions if item.get("active")}
+        for session, current, busy in self.display_monitor.live_sessions(owners):
+            lines.append(tr("bridge.display.version", session=session, version=current.version,
+                            missing=current.missing(time.monotonic(), busy), threshold=MISSING_TURNS,
+                            tools=current.missing_tools(time.monotonic(), busy)))
+        if len(lines) == 1:
+            lines.append(tr("bridge.display.version_pending"))
+        return "\n".join(lines)
+
+    async def _watch_display_version(self, application: Application) -> None:
+        owners = self.live_owners
+        if not owners or self.registry_suspended or not self.registry_available:
+            return
+        if not self.display_monitor.sessions:
+            return
+        for session, current, busy in self.display_monitor.live_sessions(owners):
+            if not current.changed_version:
+                continue
+            unresolved = {tool: prompt for prompt, (tool, _) in current.tool_turns.items()
+                          if prompt not in current.parsed_tools}
+            if unresolved:
+                events = await asyncio.to_thread(read_work_events, self.config.data_dir / "activity-tools",
+                                                 session, current.generation, since=self.started_at)
+                for event in events:
+                    prompt = unresolved.pop(event.get("tool_use_id"), None)
+                    if prompt is not None:
+                        current.parsed_tools.append(prompt)
+            now = time.monotonic()
+            missing_display = self.display_monitor.seen_frames and current.missing(now, busy) >= MISSING_TURNS
+            missing_tools = current.missing_tools(now, busy) >= MISSING_TURNS
+            if not missing_display and not missing_tools:
+                continue
+            key = "display_version_warned:" + current.version
+            if self.state.get_setting(key) or self.muted() or self.state.owner_chat() is None:
+                continue
+            if not await self._reserve_outgoing(application.bot, mode="try"):
+                return
+            # Telegram may accept a send even if the response times out.
+            # Persist the attempt first to prevent duplicate upgrade alerts.
+            self.state.set_setting(key, "1")
+            await application.bot.send_message(chat_id=self.state.owner_chat(),
+                text=tr("bridge.display.tool_warning" if missing_tools and not missing_display else
+                        "bridge.display.upgrade_warning", version=current.version))
+
     async def health(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         del context
         if not self.allowed(update):
@@ -6951,7 +7483,7 @@ class Bridge:
             ]
             disk = shutil.disk_usage(self.config.workspaces_dir)
             pending_events = len(list(self.config.events_dir.glob("*.json")))
-            await update.effective_message.reply_text(
+            await self._reply_general(update,
                 tr(
                     'bridge.health.overview',
                     bridge_name=BRIDGE_NAME,
@@ -6963,16 +7495,16 @@ class Bridge:
                     limit=self.config.max_attachment_bytes // 1024 // 1024,
                     api=self.config.telegram_api_base or tr('bridge.health.cloud'),
                     voice=self.config.groq_model if self.whisper else tr('bridge.health.no_voice'),
-                )
+                ) + "\n" + self._display_status() + "\n" + await self._display_health(sessions)
             )
         except (StarlingError, OSError) as exc:
-            await update.effective_message.reply_text(tr('bridge.health.failed', exc=exc))
+            await self._reply_general(update, tr('bridge.health.failed', exc=exc))
 
     async def help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         del context
         if not self.allowed(update):
             return
-        await update.effective_message.reply_text(
+        await self._reply_general(update,
             tr('bridge.help.commands', bridge_name=BRIDGE_NAME, note=f"{HELP_NOTE}\n\n" if HELP_NOTE else "")
         )
 
@@ -7019,21 +7551,34 @@ class Bridge:
         try:
             # starling serializes physical terminal writes. Waiting for the current
             # atomic paste must not hold admission or the session-selection lock.
-            await self._wait_terminal_control(update, session_id, self.starling.interrupt(session_id))
-            async with self.session_locks[session_id]:
-                cursor = self.state.cursor(session_id)
-                if cursor is not None:
-                    self.state.save_cursor(
-                        session_id,
-                        claude_session_id=cursor.get("claude_session_id"),  # type: ignore[arg-type]
-                        transcript_path=cursor.get("transcript_path"),  # type: ignore[arg-type]
-                        byte_offset=int(cursor.get("byte_offset", 0)),
-                        last_status="interrupted",
-                        pending=False,
-                    )
+            await self._apply_interrupt(session_id, self._wait_terminal_control(
+                update, session_id, self.starling.interrupt(session_id)))
             await self._reply_session(update, session_id, tr('bridge.control.interrupted'))
         except StarlingError as exc:
             await self._reply_session(update, session_id, tr('bridge.control.interrupt_failed', exc=exc))
+
+    async def _apply_interrupt(self, session_id, operation):
+        await operation
+        async with self.session_locks[session_id]:
+            cursor = self.state.cursor(session_id)
+            if cursor is not None:
+                self.state.save_cursor(
+                    session_id,
+                    claude_session_id=cursor.get("claude_session_id"),  # type: ignore[arg-type]
+                    transcript_path=cursor.get("transcript_path"),  # type: ignore[arg-type]
+                    byte_offset=int(cursor.get("byte_offset", 0)),
+                    last_status="interrupted",
+                    pending=False,
+                )
+
+    async def _watch_drafts(self, application):
+        while True:
+            try:
+                draft_session = await self.work_cards.tick(application.bot)
+                await self._send_typing_status(application, self.active_sessions_cache, draft_session)
+            except Exception as exc:
+                logger.debug("Draft observer deferred: %s", type(exc).__name__)
+            await asyncio.sleep(1)
 
     async def capture(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -7046,6 +7591,9 @@ class Bridge:
         if not session_id:
             await self._reply_session(update, session_id, tr('bridge.session.select_first'))
             return
+        await self._capture_session(update, session_id)
+
+    async def _capture_session(self, update: Update, session_id: str) -> None:
         try:
             info = await self.starling.inspect(session_id)
             if not info.get("active"):
@@ -7079,7 +7627,11 @@ class Bridge:
                 "tui_screen", {"session_id": session_id, **extra},
                 ttl=SCREEN_BUTTON_TTL, group_id=group_id,
             )
-            return InlineKeyboardButton(label, callback_data=f"action:{token}")
+            style = {"Enter": "success", "Escape": "danger"}.get(extra.get("key"))
+            if not extra:
+                style = "primary"
+            return InlineKeyboardButton(label, callback_data=f"action:{token}",
+                                        **(self._button_style(session_id, style) if style else {}))
 
         def key(name: str) -> InlineKeyboardButton:
             return button(TUI_KEY_LABELS[name], key=name)
@@ -7164,7 +7716,7 @@ class Bridge:
             update.update_id,
             sorted(k for k in message.to_dict() if k not in ("message_id", "date", "chat", "from")),
         )
-        await message.reply_text(
+        await self._reply_general(update,
             tr('bridge.message.unreadable')
         )
 
@@ -7226,8 +7778,9 @@ class Bridge:
 
     async def _capture_text_route(self, update: Update) -> dict[str, Any]:
         message = update.effective_message
-        reply = getattr(message, "reply_to_message", None)
+        reply = _user_reply(message)
         pending = self._pending_text_questions()
+        topic_session = self._topic_target(update)
         if reply is not None:
             binding = self.state.get_setting(f"hook_reply:{reply.message_id}")
             if binding:
@@ -7243,7 +7796,7 @@ class Bridge:
                 # yes/1 must never become an ordinary prompt or a newer answer.
                 if isinstance(origin, dict) and origin.get("session_id"):
                     return {"kind": "question", "payload": origin}
-            session_id = self._reply_target(update)
+            session_id = self._reply_target(update) or topic_session
             if session_id:
                 candidates = [item for item in pending if item.get("session_id") == session_id]
                 if len(candidates) == 1:
@@ -7256,6 +7809,10 @@ class Bridge:
             # admission, retaining the quote. A later route cannot retarget it.
             return {"kind": "session", "session_id": await self._live_target(),
                     "switch_active": False, "unlinked_reply": True}
+        if topic_session:
+            pending = [item for item in pending if item.get("session_id") == topic_session]
+            if not pending:
+                return {"kind": "session", "session_id": topic_session, "switch_active": False}
         if len(pending) > 1:
             return {"kind": "ambiguous", "questions": pending}
         if pending:
@@ -7283,7 +7840,7 @@ class Bridge:
 
     def _unlinked_reply_note(self, message: Any) -> str:
         """Keep "this answers that picture" when a forwarded dialog replies to itself."""
-        reply = getattr(message, "reply_to_message", None)
+        reply = _user_reply(message)
         if reply is None:
             return ""
         item = self.state.attachment_for_message(reply.message_id)
@@ -7327,6 +7884,7 @@ class Bridge:
                 )
                 if item is None:
                     return
+                self.work_cards.record_owner_message(item["session_id"])
                 earlier = self.state.pending_question_inputs(str(route["payload"]["session_id"]))
                 if earlier and earlier[0]["id"] != item["id"]:
                     # A voice already owns this question's earlier FIFO slot.
@@ -7426,10 +7984,13 @@ class Bridge:
             + (spoken_caption + "\n" if spoken_caption else ""),
             getattr(message, "message_id", None), file_id=voice.file_id, kind="text",
             question_route=question_route, inbox_only=question_route is not None or not session_id,
+            input_in_session_topic=self._topic_target(update) == session_id,
             title=title,
             reply_to_message_id=route.get("reply_to_message_id"),
         )
         if item is not None:
+            if session_id:
+                self.work_cards.record_owner_message(session_id)
             if (voice.duration or 0) > self.config.max_voice_seconds or (voice.file_size or 0) > self.config.max_voice_bytes:
                 self.state.finish_attachment_download(item["id"], tr("voice.limit"), permanent=True)
             if question_route is None:
@@ -7486,7 +8047,7 @@ class Bridge:
                         # block later answers; the text and reason stay /queue.
                         self.state.release_question_input(item["id"])
                         try:
-                            await bot.send_message(chat_id=chat_id, text=(
+                            await self._session_send(bot, session_id, bot.send_message, chat_id=chat_id, text=(
                                 tr("question.closed_saved")
                             ))
                         except TelegramError:
@@ -7495,7 +8056,7 @@ class Bridge:
                     continue
                 chat_id = route.get("chat_id") or self.state.owner_chat()
                 async def reply_text(text: str, **kwargs: Any) -> Any:
-                    return await bot.send_message(chat_id=chat_id, text=text, **kwargs)
+                    return await self._session_send(bot, session_id, bot.send_message, chat_id=chat_id, text=text, **kwargs)
                 update = SimpleNamespace(
                     effective_message=SimpleNamespace(
                         message_id=item["telegram_message_id"], reply_text=reply_text,
@@ -7517,12 +8078,17 @@ class Bridge:
         self, update: Update, bot: Any, voice: Any, route: dict[str, Any]
     ) -> None:
         message = update.effective_message
+        session_id = str(route.get("session_id") or (route.get("payload") or {}).get("session_id") or "")
         path = self.config.inbox_dir / f"voice-{uuid.uuid4().hex}.ogg"
 
         async def transcribe() -> str:
             if self.whisper is None:
                 raise TranscriptionError(tr("voice.stt_unavailable"))
-            await message.chat.send_action("typing")
+            if session_id and self.topics.enabled:
+                await self._session_send(bot, session_id, bot.send_chat_action,
+                                         chat_id=update.effective_chat.id, action="typing")
+            else:
+                await message.chat.send_action("typing")
             await self._save_telegram_file(bot, voice.file_id, path)
             if path.stat().st_size > self.config.max_voice_bytes:
                 raise TranscriptionError(tr("voice.too_large"))
@@ -7531,15 +8097,15 @@ class Bridge:
         try:
             transcript = await asyncio.wait_for(transcribe(), VOICE_PROCESSING_TIMEOUT)
             preview = transcript[:1200] + ("…" if len(transcript) > 1200 else "")
-            await message.reply_text(tr("voice.preview", preview=preview))
+            await self._session_reply(update, session_id, tr("voice.preview", preview=preview))
             await self._handle_user_text(update, transcript, route=route)
         except asyncio.TimeoutError:
-            await message.reply_text(tr("voice.timeout"))
+            await self._session_reply(update, session_id, tr("voice.timeout"))
         except TranscriptionError as exc:
-            await message.reply_text(str(exc))
+            await self._session_reply(update, session_id, str(exc))
         except Exception:
             logger.exception("Voice processing failed")
-            await message.reply_text(tr("voice.processing_error"))
+            await self._session_reply(update, session_id, tr("voice.processing_error"))
         finally:
             try:
                 path.unlink(missing_ok=True)
@@ -7551,22 +8117,36 @@ class Bridge:
             self.voice_task.cancel()
             await asyncio.gather(self.voice_task, return_exceptions=True)
 
+    def _incoming_topic(self, update: Update) -> dict | None:
+        thread_id = getattr(getattr(update, "effective_message", None), "message_thread_id", None)
+        chat = getattr(update, "effective_chat", None)
+        if isinstance(thread_id, int) and chat is not None:
+            return self.topics.lookup(chat.id, thread_id)
+        return None
+
+    def _topic_target(self, update: Update) -> str | None:
+        topic = self._incoming_topic(update)
+        return topic["session_id"] if topic else None
+
     async def _resolve_target(self, update: Update) -> str | None:
         # Control commands still require an unambiguous Reply target. Ordinary
         # message intake separately retains unknown Replies with the recipient.
-        if getattr(update.effective_message, "reply_to_message", None) is not None:
-            routed = self._reply_target(update)
+        if _user_reply(update.effective_message) is not None:
+            routed = self._reply_target(update) or self._topic_target(update)
             if routed is None:
                 await update.effective_message.reply_text(
                     tr("reply.unknown_target")
                 )
-            return routed
-        return await self._live_target()
+        else:
+            routed = self._topic_target(update) or await self._live_target()
+        if routed and not getattr(update, "callback_query", None):
+            self.work_cards.record_owner_message(routed)
+        return routed
 
     def _reply_target(self, update: Update) -> str | None:
-        message = update.effective_message
-        if message and message.reply_to_message:
-            message_id = message.reply_to_message.message_id
+        reply = _user_reply(update.effective_message)
+        if reply is not None:
+            message_id = reply.message_id
             routed = self.state.route_for_message(message_id)
             if routed is not None:
                 return routed
@@ -7587,8 +8167,10 @@ class Bridge:
                 ttl=300,
                 group_id=group_id,
             )
+            style = {"Enter": "success", "Escape": "danger"}.get(key)
             return InlineKeyboardButton(
-                TUI_KEY_LABELS[key], callback_data=f"action:{token}"
+                TUI_KEY_LABELS[key], callback_data=f"action:{token}",
+                **(self._button_style(session_id, style) if style else {}),
             )
 
         return InlineKeyboardMarkup(
@@ -7647,13 +8229,16 @@ class Bridge:
             update_id, session_id, "", tr("input.text"), text,
             getattr(update.effective_message, "message_id", None),
             file_id=None, kind="text", title=title,
+            input_in_session_topic=self._topic_target(update) == session_id,
         )
         if item is None:
             if getattr(update, "callback_query", None) is not None:
-                await update.effective_message.reply_text(
+                await self._session_reply(update, session_id,
                     tr("input.already_accepted")
                 )
             return
+        if not getattr(update, "callback_query", None):
+            self.work_cards.record_owner_message(session_id)
         if switch_active:
             self.state.set_active_session(session_id)
         self._remember_queued_signal(update)
@@ -7713,25 +8298,32 @@ class Bridge:
             delay = min(delay * 1.5, 2.0)
         raise StarlingError(tr("session.start_timeout"))
 
+    async def _session_reply(self, update: Update, session_id: str | None, text: str, **kwargs: Any) -> Any:
+        if session_id and self.topics.enabled and hasattr(update, "get_bot"):
+            bot = update.get_bot()
+            return await self._session_send(bot, session_id, bot.send_message,
+                                            chat_id=update.effective_chat.id, text=text, **kwargs)
+        sent = await update.effective_message.reply_text(text, **kwargs)
+        return self._record_session_message(session_id, sent)
+
     async def _reply_session(
         self, update: Update, session_id: str, text: str, **kwargs: Any
     ) -> Any:
-        sent = await update.effective_message.reply_text(text, **kwargs)
+        sent = await self._session_reply(update, session_id, text, **kwargs)
         if sent is not None and session_id:
             self.state.remember_route(sent.message_id, session_id)
         return sent
 
     async def _reply_long(self, update: Update, session_id: str, text: str) -> None:
-        message = update.effective_message
         for chunk in split_text(text):
-            sent = await message.reply_text(chunk)
-            self.state.remember_route(sent.message_id, session_id)
+            await self._reply_session(update, session_id, chunk)
 
     def _enqueue_text(self, session_id: str, title: str, text: str, source_key: str, *, source: dict | None = None) -> str:
         body = text if self.state.active_session() == session_id else tr("session_reply", title=title, text=text)
         return self._enqueue_delivery(
             session_id, source_key,
-            {"parts": [{"kind": "rich", "text": chunk, "status": "pending"}
+            {"heading": redact(tr("session_reply", title=title, text="")) if body != text else "",
+             "parts": [{"kind": "rich", "text": chunk, "status": "pending"}
                        for chunk in split_rich_text(redact(body))]}, source=source,
         )
 
@@ -7764,7 +8356,7 @@ class Bridge:
         payload["notice_retry_at"] = time.time() + 30.0
         self.state.update_delivery(item["id"], payload=payload, notice="sending")
         try:
-            sent = await bot.send_message(
+            sent = await self._session_send(bot, item["session_id"], bot.send_message,
                 chat_id=chat_id,
                 text=_unknown_delivery_text(payload),
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
@@ -7850,6 +8442,22 @@ class Bridge:
                 return self._stopped_final_allowed(latest)
             return session_id in (self.live_owners or {})
 
+        async def send_rich(*, chat_id, text, **thread):
+            markdown = _rich_safe_markdown(text)
+            data = {"chat_id": chat_id, **thread, "rich_message": {"markdown": markdown}}
+            if not self.config.telegram_api_base:
+                return await bot._post("sendRichMessage", data=data)
+
+            async def cloud_send():
+                try:
+                    receipt = await _cloud_send_rich_message(
+                        self.config.telegram_bot_token, chat_id, markdown, client=self._rich_client(), **thread)
+                except _CloudRichUnavailable as exc:
+                    raise BadRequest("cloud rich transport unavailable") from exc
+                return {"message_id": receipt}
+
+            return await self.outbound.process_request(cloud_send, (), {}, "sendRichMessage", data, None)
+
         index = 0
         while index < len(parts):
             latest = self.state.delivery(delivery_id)
@@ -7884,24 +8492,9 @@ class Bridge:
             self.state.update_delivery(delivery_id, payload=payload)
             try:
                 if kind == "rich":
-                    if self.config.telegram_api_base:
-                        async def cloud_send():
-                            try:
-                                receipt = await _cloud_send_rich_message(
-                                    self.config.telegram_bot_token, chat_id, _rich_safe_markdown(part["text"]),
-                                    client=self._rich_client())
-                            except _CloudRichUnavailable as exc:
-                                # Failure to connect proves no message was sent.
-                                raise BadRequest("cloud rich transport unavailable") from exc
-                            return {"message_id": receipt}
-                        result = await self.outbound.process_request(cloud_send, (), {},
-                            "sendRichMessage", {"chat_id": chat_id}, None)
-                        message_id = result.get("message_id")
-                    else:
-                        result = await post("sendRichMessage", data={
-                            "chat_id": chat_id, "rich_message": {"markdown": _rich_safe_markdown(part["text"])}
-                        })
-                        message_id = result.get("message_id") if isinstance(result, dict) else None
+                    result = await self._session_send(bot, session_id, send_rich, chat_id=chat_id, text_limit=30_000,
+                                                      heading=payload.get("heading", "") if index == 0 else "", text=part["text"])
+                    message_id = result.get("message_id") if isinstance(result, dict) else None
                     if message_id is None:
                         raise NetworkError("sendRichMessage returned no receipt")
                     message_id = MessageLedger._positive_id(message_id)
@@ -7911,6 +8504,11 @@ class Bridge:
                     # receipt after validation; the PTB branch is idempotent.
                     await self.message_ledger.run(self.message_ledger.observe_result,
                         "sendRichMessage", {"chat_id": chat_id}, {"message_id": message_id})
+                elif kind == "display_document":
+                    sent = await self._session_send(bot, session_id, bot.send_document, chat_id=chat_id,
+                                                   heading=payload.get("heading", "") if index == 0 else "", document=part["text"].encode(),
+                                                   filename="Claude.txt", caption=part["caption"])
+                    message_id = sent.message_id
                 elif kind == "file":
                     staged = Path(part["path"])
                     if (not staged.resolve().is_relative_to((self.config.outbox_dir / "files").resolve())
@@ -7918,10 +8516,11 @@ class Bridge:
                             or staged.stat().st_size > self.config.max_attachment_bytes):
                         raise OSError(errno.EINVAL, "queued Claude file is unavailable or exceeds attachment limit")
                     sent = await self._send_file(bot, chat_id, Path(part["path"]),
-                                                filename=part["filename"], caption=part["caption"])
+                                                filename=part["filename"], caption=part["caption"], session_id=session_id)
                     message_id = sent.message_id
                 else:
-                    sent = await bot.send_message(chat_id=chat_id, text=part["text"])
+                    sent = await self._session_send(bot, session_id, bot.send_message, chat_id=chat_id,
+                                                    heading=payload.get("heading", "") if index == 0 else "", text=part["text"])
                     message_id = sent.message_id
             except (_CloudRichUnavailable, BadRequest, InvalidToken) as exc:
                 if kind == "rich" and (
@@ -7967,7 +8566,11 @@ class Bridge:
                 part["status"] = "pending"
                 self.state.update_delivery(delivery_id, payload=payload)
                 raise
-            self.state.delivery_ack(delivery_id, index, int(message_id))
+            # Later work-card edits must preserve the body Telegram actually
+            # displayed, including whether the session heading was needed.
+            displayed = getattr(sent, "text", None) if kind == "plain" and self.topics.enabled else None
+            self.state.delivery_ack(delivery_id, index, int(message_id),
+                                    displayed_text=displayed if isinstance(displayed, str) else None)
             payload = self.state.delivery(delivery_id)["payload"]
             parts = payload["parts"]
             index += 1
@@ -8049,6 +8652,8 @@ class Bridge:
                     or bool(self.session_retry_after)
                     or any(row.get("pending") for row in self.state.cursors().values())
                     or bool(self.state.deliveries()))
+        if name == "_process_display_stops":
+            return any((self.config.data_dir / "activity").glob("*.stop.json"))
         if name == "_process_events":
             return any(self.config.events_dir.glob("*.json"))
         if name == "_process_outbox":
@@ -8079,11 +8684,13 @@ class Bridge:
     async def watch(self, application: Application) -> None:
         # These cards unblock Claude and can arrive during a long pacing wait.
         interactive = asyncio.create_task(self._watch_interactive_events(application))
+        drafts = asyncio.create_task(self._watch_drafts(application))
         try:
             await self._watch_sessions(application)
         finally:
             interactive.cancel()
-            await asyncio.gather(interactive, return_exceptions=True)
+            drafts.cancel()
+            await asyncio.gather(interactive, drafts, return_exceptions=True)
 
     async def _watch_interactive_events(self, application: Application) -> None:
         while True:
@@ -8100,6 +8707,11 @@ class Bridge:
         while True:
             try:
                 self.refresh_heartbeat()
+                await self.topics.refresh(application.bot)
+                if time.monotonic() >= self.activity_prune_at:
+                    self.activity_prune_at = time.monotonic() + 60
+                    for spool in ("activity", "activity-tools"):
+                        await asyncio.to_thread(expire_activity, self.config.data_dir / spool, time.time())
                 await self._delete_expired_messages(application.bot)
                 expired = self.state.sweep_expired_questions()
                 if expired:
@@ -8136,11 +8748,13 @@ class Bridge:
                     # Late hooks are processed in this pass, as before: deferring a
                     # Stop lets _watch_once settle the turn first and lose its final.
                     (self._process_events, (application, sessions, None, False)),
+                    (self._process_display_stops, (application, sessions)),
+                    (self._watch_display_version, (application,)),
                     (self._ensure_question_popups, ()),
                     (self._watch_tui_gates, (application, sessions)),
                     (self._watch_context_thresholds, (application, sessions)),
-                    (self._send_typing_status, (application, sessions)),
                     (self._sync_session_keyboard, (application.bot,)),
+                    (self._sync_session_topics, (application.bot, sessions)),
                     (self._watch_hook_drift, (application, now)),
                 ]
                 for phase, args in phases:
@@ -8170,6 +8784,51 @@ class Bridge:
             except Exception:
                 logger.exception("Session watcher iteration failed")
             await asyncio.sleep(self.config.poll_seconds)
+
+    async def _sync_session_topics(self, bot: Any, sessions: list[dict]) -> None:
+        # Recheck draining sessions between full registry polls.
+        # A missing row in the active list alone cannot prove termination.
+        chat = self.state.owner_chat()
+        if (not self.topics.enabled or chat is None or not self.registry_available
+                or getattr(self, "registry_failures", 0)):
+            return
+        fresh = self.topic_registry_poll != self.registry_polled_at
+        if not fresh and not self.topic_stop_deadlines:
+            return
+        self.topic_registry_poll = self.registry_polled_at
+        live = {str(info["id"]) for info in sessions if info.get("active") and info.get("id")}
+        rows = self.state.topics(chat)
+        mapped = {row["session_id"] for row in rows}
+        self.startup_topics.intersection_update(mapped)
+        for sid in self.topic_stop_deadlines.keys() - mapped:
+            del self.topic_stop_deadlines[sid]
+        for row in rows:
+            sid = row["session_id"]
+            if not fresh and sid not in self.topic_stop_deadlines:
+                continue
+            active = sid in live
+            silent = False
+            if active:
+                self.startup_topics.discard(sid)
+                self.topic_stop_deadlines.pop(sid, None)
+            else:
+                if row["status"] == "closed":
+                    continue
+                try:
+                    info = await self.starling.inspect(sid)
+                except (StarlingError, OSError, ValueError):
+                    continue
+                if info.get("active") is not False:
+                    continue
+                if self.state.topic_delivery_pending(sid):
+                    now = time.monotonic()
+                    if now < self.topic_stop_deadlines.setdefault(sid, now + 60):
+                        continue
+                silent = sid in self.startup_topics and row["created_at"] < self.started_at
+            await self.topics.sync(bot, chat, sid, active=active, title=self._session_title(sid), silent=silent)
+            if not active and (self.state.topic(chat, sid) or {}).get("status") in {"closed", "deleted"}:
+                self.startup_topics.discard(sid)
+                self.topic_stop_deadlines.pop(sid, None)
 
     async def _watch_hook_drift(self, application: Application, now: float) -> None:
         """Bounded read-only check every 15 minutes; same alert at most per 6h."""
@@ -8240,18 +8899,19 @@ class Bridge:
         *,
         filename: str,
         caption: str,
+        session_id: str = "",
     ) -> Any:
         media_type, _ = mimetypes.guess_type(filename)
         if media_type and media_type.startswith("image/"):
             try:
-                return await bot.send_photo(
+                return await self._session_send(bot, session_id, bot.send_photo,
                     chat_id=chat_id, photo=path, caption=caption[:1024]
                 )
             except BadRequest:
                 # Telegram does not accept every image encoding as a photo;
                 # preserve delivery by falling back to a regular document.
                 pass
-        return await bot.send_document(
+        return await self._session_send(bot, session_id, bot.send_document,
             chat_id=chat_id,
             document=path,
             filename=filename,
@@ -8382,24 +9042,66 @@ class Bridge:
             )
             self.state.set_setting(key, str(band))
 
+    def _activity_thread(self, chat_id, session_id):
+        row = self.state.topic(chat_id, session_id) if self.topics.enabled else None
+        return row["thread_id"] if row and row["status"] == "open" else None
+
     async def _send_typing_status(
-        self, application: Application, sessions: list[dict[str, Any]]
+        self, application: Application, sessions: list[dict[str, Any]], draft_session: str | None = None,
     ) -> None:
         chat_id = self.state.owner_chat()
-        selected = self.state.active_session()
-        if chat_id is None or not selected or not await self._eligible_session(selected):
+        if chat_id is None or self.muted() or not self.outbound.activity_available():
             return
-        info = next(
-            (item for item in sessions if str(item.get("id") or "") == selected),
-            None,
-        )
-        cursor = self.state.cursor(selected) or {}
-        claude = (info or {}).get("claude") or {}
-        busy = bool(cursor.get("pending")) or str(claude.get("status") or "") == "busy"
-        if selected in self.session_stopped_at and not cursor.get("pending"):
-            busy = False
-        if busy:
-            await application.bot.send_chat_action(chat_id=chat_id, action="typing")
+        selected = self.state.active_session()
+        now = time.monotonic()
+        candidates = {}
+        for info in sessions:
+            sid = str(info.get("id") or "")
+            if not sid or sid == draft_session or (sid != selected and not self.topics.enabled):
+                continue
+            thread = self._activity_thread(chat_id, sid)
+            if thread is not None or sid == selected:
+                candidates[chat_id, thread] = sid
+
+        # Retain the last attempt for fairness across topics, and keep the
+        # cooldown if a session disappears and returns between ticks.
+        self.typing_sent_at = {key: stamp for key, stamp in self.typing_sent_at.items()
+                               if key in candidates or now - stamp < 4}
+        attempts = 0
+        for key in sorted(candidates, key=lambda key: self.typing_sent_at.get(key, -math.inf)):
+            now = time.monotonic()
+            if now - self.typing_sent_at.get(key, -math.inf) < 4:
+                break
+            if self.muted() or chat_id != self.state.owner_chat():
+                return
+            sid = candidates[key]
+            if not await self._eligible_session(sid):
+                continue
+            # The owner may have switched recipients or answered a question
+            # while a previous topic's Telegram call was in flight.
+            claude = self.live_owners[sid].get("claude") or {}
+            pending = (self.state.cursor(sid) or {}).get("pending")
+            if not pending and (sid in self.session_stopped_at or claude.get("status") != "busy"):
+                continue
+            if self._waiting_for_owner(sid, claude):
+                continue
+            if key[1] is None and sid != self.state.active_session():
+                continue
+            if attempts and self._activity_thread(chat_id, sid) != key[1]:
+                continue
+            address = {"message_thread_id": key[1]} if key[1] is not None else {}
+            try:
+                with self.outbound.activity_slot(consume=False):
+                    self.typing_sent_at[key] = time.monotonic()
+                    attempts += 1
+                    await application.bot.send_chat_action(chat_id=chat_id, action="typing", **address)
+            except ActivityFrameSkipped:
+                return
+            except Exception:
+                # Ephemeral signals have no delivery receipt or topic lifecycle effects.
+                pass
+            if attempts == 8:
+                break
 
     async def _process_events(
         self,
@@ -8554,18 +9256,18 @@ class Bridge:
                     self.state.set_setting(completed_key, "1")
                 self.state.invalidate_action_group(f"permission:{event_id}")
             if uncertain:
-                await update.effective_message.reply_text(
+                await self._session_reply(update, str(payload.get("session_id") or payload.get("starling_id") or ""),
                     tr("permission.interrupted")
                 )
                 return True
             if already_granted:
-                await update.effective_message.reply_text(tr("permission.already_granted"))
+                await self._session_reply(update, str(payload.get("session_id") or payload.get("starling_id") or ""), tr("permission.already_granted"))
                 return True
         except (OSError, ValueError) as exc:
-            await update.effective_message.reply_text(tr("permission.grant_failed", exc=exc))
+            await self._session_reply(update, str(payload.get("session_id") or payload.get("starling_id") or ""), tr("permission.grant_failed", exc=exc))
             return False
         told = await self._tell_claude_to_retry(payload, update)
-        notice = await update.effective_message.reply_text(
+        notice = await self._session_reply(update, str(payload.get("session_id") or payload.get("starling_id") or ""),
             tr("permission.late_queued" if told else "permission.late_manual")
         )
         self._mark_dismissable(update, notice)
@@ -8580,6 +9282,7 @@ class Bridge:
         *,
         retry_payload: dict[str, object] | None = None,
     ) -> InlineKeyboardMarkup:
+        session_id = str((event or {}).get("_starling_id") or (retry_payload or {}).get("starling_id") or "")
         group_id = f"permission:{event_id}"
         late = event_name == "PermissionDenied"
         ttl_cap = 330 + (self.LATE_RETRY_SECONDS if late else 0)
@@ -8590,6 +9293,7 @@ class Bridge:
             payload: dict[str, object] = {
                 "event_id": event_id,
                 "event_name": event_name,
+                "starling_id": session_id,
                 "decision": decision,
                 "expires_at": expires_at,
             }
@@ -8617,10 +9321,12 @@ class Bridge:
             [
                 [
                     InlineKeyboardButton(
-                        allow_label, callback_data=f"action:{tokens['allow']}"
+                        allow_label, callback_data=f"action:{tokens['allow']}",
+                            **self._button_style(session_id, "success")
                     ),
                     InlineKeyboardButton(
-                        deny_label, callback_data=f"action:{tokens['deny']}"
+                        deny_label, callback_data=f"action:{tokens['deny']}",
+                            **self._button_style(session_id, "danger")
                     ),
                 ]
             ]
@@ -8802,12 +9508,14 @@ class Bridge:
                         # text identity and prompt. A huge completed row may be
                         # outside the hook tail; durable output still proves it.
                         answer_hash = hashlib.sha256(answer.encode()).hexdigest()
+                        normalized_answer = text_digest(answer)
                         durable_rows: dict[int, set[str]] = defaultdict(set)
                         for delivered in self.state.deliveries(session_id, pending_only=False):
                             source = delivered["payload"].get("source") or {}
                             record_id = str(source.get("record_id") or "")
                             record_uuid = str(event.get("_last_assistant_uuid") or "")
-                            if (source.get("row_text_hash") == answer_hash
+                            if ((source.get("row_text_hash") == answer_hash
+                                    or source.get("reply_digest") == normalized_answer)
                                     and source.get("prompt_end") == prompt_end
                                     and source.get("transcript_path") == str(Path(transcript).resolve())
                                     and source.get("claude_session_id") == claude_session_id
@@ -8836,7 +9544,7 @@ class Bridge:
                             texts_by_row[record.start_offset].append(record)
                         matching_rows.extend({record.record_id for record in parts}
                             for parts in texts_by_row.values()
-                            if "\n\n".join(record.text for record in parts).strip() == answer)
+                            if text_digest("\n\n".join(record.text for record in parts)) == normalized_answer)
                     await self._flush_live(
                         application,
                         session_id=session_id,
@@ -8908,7 +9616,10 @@ class Bridge:
                     if not any(item["event_id"] == event_id for item in fallbacks):
                         fallbacks.append(fallback)
                     self.state.set_setting("stop_fallbacks:" + session_id, json.dumps(fallbacks[-128:]))
-                    self._enqueue_text(session_id, title, answer, "hook:" + event_id, source=event_source)
+                    fallback_source = dict(event_source, origin="stop", reply_digest=text_digest(answer),
+                                           reply_normalized=normalize_reply(redact(answer)),
+                                           prompt_end=prompt_end, turn_id=str(event.get("turn_id") or ""))
+                    self._enqueue_text(session_id, title, answer, "hook:" + event_id, source=fallback_source)
                 elif safe_transcript:
                     # The incremental scanner owns the still-unflushed final;
                     # rereading this turn cannot make an empty Stop authoritative.
@@ -8979,6 +9690,8 @@ class Bridge:
                 self.state.set_setting(f"compact_before:{session_id}", str(before))
             if session_id:
                 self.state.set_setting(f"compact_pending:{session_id}", str(time.time()))
+                self.state.set_setting(f"compact_started:{session_id}",
+                                       str(created_at or time.time()))
             await self._compact_message(application.bot, session_id, title, before,
                                         automatic=trigger != "manual", event_id=event_id,
                                         event_created_at=created_at or None)
@@ -9032,7 +9745,7 @@ class Bridge:
                 else None
             )
             sent = await self._send_background_message(application.bot, _mode="immediate",
-                chat_id=chat_id,
+                _session_id=session_id, chat_id=chat_id,
                 text=self._hook_text(tr("permission.card", title=title, title_suffix=title_suffix, summary=permission_summary(event))),
                 reply_markup=keyboard,
             )
@@ -9061,7 +9774,7 @@ class Bridge:
             )
             self._stage_tmux_question(payload)
             sent = await self._send_background_message(application.bot, _mode="immediate",
-                chat_id=chat_id,
+                _session_id=session_id, chat_id=chat_id,
                 text=self._hook_text(tr("question.card", title=title, text=text)),
                 reply_markup=keyboard,
             )
@@ -9103,10 +9816,12 @@ class Bridge:
             rows.append(
                 [
                     InlineKeyboardButton(
-                        tr("mcp.answer_json"), callback_data=f"action:{reply_token}"
+                        tr("mcp.answer_json"), callback_data=f"action:{reply_token}",
+                            **self._button_style(session_id, "primary")
                     ),
                     InlineKeyboardButton(
-                        tr("permission.deny"), callback_data=f"action:{cancel_token}"
+                        tr("permission.deny"), callback_data=f"action:{cancel_token}",
+                            **self._button_style(session_id, "danger")
                     ),
                 ]
             )
@@ -9115,7 +9830,7 @@ class Bridge:
             )[:1800]
             message = redact(str(event.get("message") or tr("mcp.request_default")))
             sent = await self._send_background_message(application.bot, _mode="immediate",
-                chat_id=chat_id,
+                _session_id=session_id, chat_id=chat_id,
                 text=self._hook_text(tr("mcp.card", title=title, message=message, schema=schema)),
                 reply_markup=InlineKeyboardMarkup(rows),
             )
@@ -9239,7 +9954,9 @@ class Bridge:
             token = self.state.create_action(
                 "resume_choice", payload, ttl=330, group_id=group_id
             )
-            return InlineKeyboardButton(label, callback_data=f"action:{token}")
+            style = "danger" if choice == "cancel" else "primary"
+            return InlineKeyboardButton(label, callback_data=f"action:{token}",
+                                        **self._button_style(session_id, style))
 
         tui = tui or {}
         offered = [str(key) for key in tui.get("options") or []]
@@ -9429,12 +10146,15 @@ class Bridge:
                  "question": question.rstrip().rpartition("\n")[2]},
                 ttl=self.WAITING_ACTION_TTL, group_id=group_id,
             )
-            rows.append([InlineKeyboardButton(label, callback_data=f"action:{token}")])
+            style = self._choice_style(original)
+            rows.append([InlineKeyboardButton(label, callback_data=f"action:{token}",
+                                              **self._button_style(session_id, style))])
         cancel = self.state.create_action(
             "tui_key", {**common, "session_id": session_id, "key": "Escape"},
             ttl=300, group_id=group_id,
         )
-        rows.append([InlineKeyboardButton(tr("tui.waiting.cancel"), callback_data=f"action:{cancel}"),
+        rows.append([InlineKeyboardButton(tr("tui.waiting.cancel"), callback_data=f"action:{cancel}",
+            **self._button_style(session_id, "danger")),
                      self._waiting_capture_button(session_id)])
         return InlineKeyboardMarkup(rows)
 
@@ -9482,10 +10202,12 @@ class Bridge:
             return
         query = update.callback_query
         keyboard = InlineKeyboardMarkup([[self._waiting_capture_button(session_id)]])
+        chosen = False
         if not self._waiting_card_is_current(session_id, payload):
             text = tr("tui.waiting.stale")
             keyboard = None
         elif action == "tui_choose_decline":
+            chosen = True
             text = tr("tui.waiting.declined")
         elif action == "tui_choose" and payload.get("danger"):
             group_id = self._waiting_action_group(session_id)
@@ -9496,8 +10218,10 @@ class Bridge:
                 "tui_choose_decline", payload, ttl=self.WAITING_ACTION_TTL, group_id=group_id,
             )
             keyboard = InlineKeyboardMarkup([[
-                InlineKeyboardButton(tr("tui.waiting.confirm_yes", label=label), callback_data=f"action:{approve}"),
-                InlineKeyboardButton(tr("tui.waiting.confirm_no"), callback_data=f"action:{decline}"),
+                InlineKeyboardButton(tr("tui.waiting.confirm_yes", label=label), callback_data=f"action:{approve}",
+                    **self._button_style(session_id, "success")),
+                InlineKeyboardButton(tr("tui.waiting.confirm_no"), callback_data=f"action:{decline}",
+                    **self._button_style(session_id, "danger")),
             ]])
             text = tr("tui.waiting.confirm", label=label, question=payload.get("question") or "")
         else:
@@ -9508,6 +10232,7 @@ class Bridge:
                 if callable(get_bot):
                     self._schedule_attachment_queue(SimpleNamespace(bot=get_bot()), session_id=session_id,
                                                     force=True, wake=True)
+                chosen = True
                 text = tr("tui.waiting.applied", label=label)
                 keyboard = None
             elif result == 65:
@@ -9516,7 +10241,10 @@ class Bridge:
             else:
                 text = tr("tui.waiting.failed")
         try:
-            await query.edit_message_text(text, reply_markup=keyboard)
+            if chosen:
+                await self._edit_choice(query, session_id, keyboard, text=text)
+            else:
+                await query.edit_message_text(text, reply_markup=keyboard)
         except TelegramError:
             logger.debug("Unable to update the waiting card", exc_info=True)
 
@@ -10179,7 +10907,7 @@ class Bridge:
                     pending_tools={}, end_offset=record.new_offset)
                 siblings = [part for part in (*parsed.records, *parsed.deferred_records)
                             if part.start_offset == record.start_offset and part.text]
-            if "\n\n".join(part.text for part in siblings).strip() != item["text"].strip():
+            if text_digest("\n\n".join(part.text for part in siblings)) != text_digest(item["text"]):
                 continue
             if item.get("record_uuid"):
                 if not record.record_id.startswith("uuid:" + item["record_uuid"] + ":text:"):
@@ -10204,13 +10932,152 @@ class Bridge:
             return True
         return False
 
+    def _display_owns_record(self, session_id: str, source: dict) -> bool:
+        digest = source.get("reply_digest")
+        return bool(digest and self.state.owns_reply_text(session_id, source, digest, display_only=True))
+
+    def _enqueue_recovered_reply(self, session_id: str, title: str, text: str,
+                                 source_key: str, origin: dict) -> str:
+        heading = (tr("session_reply", title=title, text="")
+                   if self.state.active_session() != session_id else "")
+        label = heading + tr("bridge.display.recovered")
+        text = redact(text)
+        body = label + "\n\n" + text
+        if len(body.encode("utf-16-le")) <= MAX_TELEGRAM_TEXT * 2:
+            part = {"kind": "plain", "text": body}
+        else:
+            # Keep even a multi-frame answer within one Telegram message.
+            part = {"kind": "display_document", "text": text, "caption": label}
+        return self._enqueue_delivery(session_id, source_key, {"heading": heading,
+                                       "parts": [dict(part, status="pending")]}, source=origin)
+
+    async def _reconcile_display_turn(self, session_id, title, event, source, since,
+                                      cutoff, stamp, messages, prompt_end) -> bool:
+        generation = source["claude_session_id"]
+        self.display_monitor.parsed_turn(session_id, generation, prompt_end)
+        turn = messages[0][0]
+        origin = dict(source, origin="display", turn_id=turn, prompt_end=prompt_end,
+                      turn_start=since, turn_stop=stamp)
+        matches = self.state.display_matcher(session_id, origin)
+        missing = []
+        for _, message, text, _ in messages:
+            normalized = normalize_reply(redact(text))
+            if normalized and not matches(normalized):
+                missing.append((message, text, normalized))
+        if not missing:
+            return False
+        total = int(self.state.get_setting("display_mismatches") or 0)
+        self.state.set_setting("display_mismatches", str(total + len(missing)))
+        logger.info("MessageDisplay %s: %d mismatches (message_id, length) %r",
+                    session_id, len(missing), [(mid[:256], len(text)) for mid, text, _ in missing])
+        if self.state.get_setting("display_recovery") != "on":
+            return False
+        try:
+            fresh = await asyncio.to_thread(turn_started_after, Path(source["transcript_path"]), generation,
+                                           event.get("_transcript_prompt_end"), cutoff, messages[0][3])
+        except OSError:
+            # The transcript may rotate after Stop. Retire this observed mismatch.
+            return False
+        if not fresh:
+            return False
+        _, text, normalized = missing[0]
+        digest = text_digest(text)
+        origin.update(reply_digest=digest, reply_normalized=normalized)
+        # Share the existing final-answer fallback's durable identity.
+        key = ("hook:" + event["_bridge_event_id"] if digest == event.get("last_assistant_digest")
+               else "display:" + hashlib.sha256(json.dumps([generation, turn]).encode()).hexdigest())
+        return bool(self._enqueue_recovered_reply(session_id, title, text, key, origin))
+
+    async def _process_display_stops(self, application: Application, sessions: list[dict]) -> None:
+        if self.muted() or self.state.owner_chat() is None:
+            return
+        self._set_live_owners(sessions)
+        if self.registry_suspended or not self.registry_available:
+            return
+        directory = self.config.data_dir / "activity"
+        muted_until = float(self.state.get_setting("display_discard_before") or 0)
+        pending_stops = set()
+        for marker in sorted(directory.glob("*.stop.json")):
+            try:
+                if marker.stat().st_size > 65536:
+                    marker.unlink(missing_ok=True)
+                    continue
+                event = json.loads(marker.read_bytes())
+                if not isinstance(event, dict) or event.get("agent_id") or not all(
+                    isinstance(event.get(field), str) and event[field]
+                    for field in ("_starling_id", "_bridge_event_id", "session_id", "transcript_path")
+                ):
+                    marker.unlink(missing_ok=True)
+                    continue
+                prompt_offset = event.get("_transcript_prompt_end")
+                if prompt_offset is not None and (type(prompt_offset) is not int
+                                                  or not 0 < prompt_offset < 2**63):
+                    marker.unlink(missing_ok=True)
+                    continue
+                session_id = event["_starling_id"]
+                stamp = float(event["_created_at"])
+                event_id = event["_bridge_event_id"]
+                if (not math.isfinite(stamp) or stamp <= muted_until or not 0 <= time.time() - stamp <= 600
+                        or not EVENT_ID_RE.fullmatch(event_id) or event["hook_event_name"] != "Stop"):
+                    marker.unlink(missing_ok=True)
+                    continue
+                if session_id in pending_stops:
+                    continue
+                # Wait for the legacy final-answer fallback to either settle or retire.
+                # Its delivery evidence then covers partial display renderings, too.
+                if (time.time() - stamp < DISPLAY_GRACE or
+                        (event.get("last_assistant_digest")
+                         and (self.config.events_dir / f"{event_id}.json").exists())):
+                    pending_stops.add(session_id)
+                    continue
+                info = (self.live_owners or {}).get(session_id) or {}
+                current = info.get("claude") or {}
+                generation = event["session_id"]
+                if (not generation or current.get("sessionId") != generation or not
+                        await self._eligible_session(session_id, event["transcript_path"])):
+                    marker.unlink(missing_ok=True)
+                    continue
+                boundary_key = f"display_previous_stop:{session_id}:{generation}"
+                since = max(muted_until, float(self.state.get_setting(boundary_key) or 0))
+                messages, paths = await asyncio.to_thread(stopped_display, directory, session_id,
+                    generation, str(event.get("turn_id") or ""), stamp, since)
+                async with self.session_locks[session_id]:
+                    current = ((self.live_owners or {}).get(session_id) or {}).get("claude") or {}
+                    if (self.muted() or current.get("sessionId") != generation
+                            or not await self._eligible_session(session_id, event["transcript_path"])):
+                        continue
+                    title = str(info.get("title") or session_id)
+                    source = self._source(session_id, transcript=event["transcript_path"], claude_id=generation)
+                    prompt_end = event.get("_transcript_prompt_end")
+                    if prompt_end is None:
+                        cursor = self.state.transcript_generation(session_id, source["transcript_path"], generation)
+                        prompt_end = (cursor or {}).get("prompt_end")
+                    queued = messages and await self._reconcile_display_turn(
+                        session_id, title, event, source, since, muted_until, stamp, messages, prompt_end)
+                    # A Stop may have arrived while a previous session's Telegram
+                    # request was waiting. Fence its draft before consuming the marker.
+                    self.work_cards.observe_stop(session_id, generation, stamp, event)
+                    self.state.set_setting(boundary_key, str(max(since, stamp)))
+                    for path in paths:
+                        path.unlink(missing_ok=True)
+                    marker.unlink(missing_ok=True)
+                if queued:
+                    await self._drain_deliveries(application, session_id)
+            except OSError:
+                # The activity producer can prune files while this phase runs.
+                # Retain a still-present marker for transient read/write errors.
+                continue
+            except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+                logger.warning("Invalid display Stop marker %s", marker.name)
+                marker.unlink(missing_ok=True)
+
     async def _queue_transcript_record(self, session_id: str, title: str,
                                        record: AssistantRecord, path: Path, source: dict) -> bool:
         """Transfer one validated record to the common durable delivery queue."""
         queued = False
         if record.created_at:
             self._ingest_outbox(session_id=session_id, before=record.created_at)
-        if record.text:
+        if record.text and not self._display_owns_record(session_id, source):
             self._enqueue_text(session_id, title, record.text, "record:" + record.record_id, source=source)
             queued = True
         for attachment in record.files:
@@ -10374,6 +11241,11 @@ class Bridge:
                                     (identity for identity in skipped_ids if identity not in preserved_ids))
         if retire_generation:
             result = await asyncio.to_thread(self._retire_transcript_result, result, pending_tools)
+        if not retire_generation:
+            for prompt, tool_id, version, created_at, generation_id in result.tool_turns:
+                if created_at >= self.started_at and generation_id in (None, claude_session_id):
+                    self.display_monitor.transcript_tool(session_id, claude_session_id, version,
+                                                         prompt, tool_id, time.monotonic())
         queued = False
         ready = await asyncio.to_thread(
             self.state.ready_transcript_records, session_id, transcript, claude_session_id,
@@ -10402,6 +11274,10 @@ class Bridge:
             records = tuple(record for record in records
                             if record.new_offset > boundary or record.record_id in permitted)
         for record in records:
+            if (record.claude_version and record.text and record.created_at >= self.started_at
+                    and (not record.claude_session_id or record.claude_session_id == claude_session_id)):
+                self.display_monitor.transcript_turn(session_id, claude_session_id, record.claude_version,
+                                                     record.prompt_end, time.monotonic())
             if self.state.record_seen(session_id, record.record_id):
                 continue
             if await self._consume_stop_fallback(session_id, record, path, claude_session_id):
@@ -10598,7 +11474,7 @@ class Bridge:
             if isinstance(update, Update) and self.allowed(update):
                 message = update.effective_message
                 if message is not None:
-                    await message.reply_text(
+                    await self._reply_general(update,
                         tr("handler.failed")
                     )
                     return
@@ -10700,6 +11576,7 @@ class Bridge:
 
     async def start_background(self, bot: Any) -> None:
         """Start the observers and recovery shared by polling and the stand."""
+        await self.topics.refresh(bot)
         self.lost_message_task = asyncio.create_task(self._watch_lost_messages(bot))
         await self._delete_expired_messages(bot)
         await self._sync_delivery_signals(bot)
@@ -10750,6 +11627,7 @@ class Bridge:
                 BotCommand("model", tr("command.model")),
                 BotCommand("compact", tr("command.compact")),
                 BotCommand("stop", tr("command.stop")),
+                BotCommand("settings", tr("bridge.settings.title")),
                 BotCommand("help", tr("command.help")),
             ]
             await app.bot.set_my_commands(commands)
@@ -10842,6 +11720,9 @@ class Bridge:
         application.add_handler(CommandHandler("rename", self.rename))
         application.add_handler(CommandHandler("cancel", self.cancel))
         application.add_handler(CommandHandler("status", self.status))
+        application.add_handler(CommandHandler("recovery", self.display_recovery))
+        application.add_handler(CommandHandler("settings", self.settings))
+        application.add_handler(CommandHandler("v", self.work_view))
         application.add_handler(CommandHandler("context", self.context_info))
         application.add_handler(CommandHandler("history", self.history))
         application.add_handler(CommandHandler("model", self.model))
@@ -11000,6 +11881,17 @@ def _media_label(media: Any, original_name: str) -> str:
     return " · ".join(bits)
 
 
+def _user_reply(message: Any) -> Any:
+    """Telegram may attach the topic creation message to an ordinary prompt."""
+    reply = getattr(message, "reply_to_message", None)
+    if reply is None or getattr(reply, "forum_topic_created", None) is not None:
+        return None
+    thread_id = getattr(message, "message_thread_id", None)
+    if thread_id is not None and getattr(reply, "message_id", None) == thread_id:
+        return None
+    return reply
+
+
 def _incoming_media(message: Any) -> tuple[Any, str] | None:
     document = getattr(message, "document", None)
     if document is not None:
@@ -11119,7 +12011,7 @@ def _rich_safe_markdown(markdown: str) -> str:
 
 
 async def _cloud_send_rich_message(
-    token: str, chat_id: int, markdown: str, *, client: Any = None,
+    token: str, chat_id: int, markdown: str, *, client: Any = None, message_thread_id: int | None = None,
 ) -> int | None:
     """sendRichMessage via official Bot API. Local servers do not implement it.
 
@@ -11131,6 +12023,8 @@ async def _cloud_send_rich_message(
     url = f"{CLOUD_BOT_API_ORIGIN}/bot{token}/sendRichMessage"
     try:
         data = {"chat_id": chat_id, "rich_message": {"markdown": markdown}}
+        if message_thread_id is not None:
+            data["message_thread_id"] = message_thread_id
         if client is None:
             # Standalone callers keep an explicit, bounded lifecycle. Bridge
             # deliveries pass the shared client closed by post_shutdown.

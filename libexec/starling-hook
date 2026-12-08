@@ -22,6 +22,11 @@ import sys
 import uuid
 from pathlib import Path
 
+ACTIVITY_SESSION_LIMIT = 256
+ACTIVITY_GLOBAL_LIMIT = 1024
+ACTIVITY_MAX_AGE = 30 * 60
+ACTIVITY_RECORD_BYTES = 64 * 1024
+
 ALLOWED_EVENTS = {
     "Stop",
     "StopFailure",
@@ -277,9 +282,72 @@ def prompt_cli(args: list[str]) -> int:
         return 65
 
 
+def prune_activity(directory: Path, session_key: str, now_ns: int) -> None:
+    # Filename timestamps avoid stat/read on the display-critical path.
+    cutoff = now_ns - ACTIVITY_MAX_AGE * 10**9
+    session_count = total = 0
+    for name in sorted(os.listdir(directory), reverse=True):
+        if name.endswith(".display.json"):
+            continue
+        parts = name.removeprefix(".").split("-", 2)
+        if len(parts) != 3 or not parts[0].isdigit():
+            continue
+        stale = int(parts[0]) < cutoff
+        if name.endswith(".json"):
+            total += 1
+            if parts[1] == session_key:
+                session_count += 1
+                stale |= session_count > ACTIVITY_SESSION_LIMIT
+            stale |= total > ACTIVITY_GLOBAL_LIMIT
+        if stale:
+            (directory / name).unlink(missing_ok=True)
+
+
+def record_stop(payload: dict, starling_id: str) -> None:
+    row = {"hook_event_name": "Stop", "_starling_id": starling_id}
+    for key in ("session_id", "turn_id", "agent_id"):
+        value = payload.get(key)
+        if isinstance(value, str) and len(value) <= 256:
+            row[key] = value
+    # Pair with the legacy event without retaining a second copy of the reply.
+    row["_created_at"] = payload["_created_at"]
+    row["_bridge_event_id"] = payload["_bridge_event_id"]
+    if "_transcript_prompt_end" in payload:
+        row["_transcript_prompt_end"] = payload["_transcript_prompt_end"]
+    transcript = payload.get("transcript_path")
+    if isinstance(transcript, str) and len(transcript) <= 4096:
+        row["transcript_path"] = transcript
+    last = payload.get("last_assistant_message")
+    if isinstance(last, str) and last.strip():
+        # Mirror display.normalize_reply without importing the bridge in a hook.
+        plain = re.sub(r"</?(cc-memory|cc_memory|ccmemory|CC-MEMORY|CC_MEMORY|CCMEMORY)(?=[\s/>])[^>]{0,1024}>",
+                       "", last)
+        row["last_assistant_digest"] = hashlib.sha256("".join(plain.split()).encode()).hexdigest()
+    raw = json.dumps(row, separators=(",", ":"), ensure_ascii=False).encode()
+    if len(raw) > ACTIVITY_RECORD_BYTES:
+        return
+    directory = bridge_directory() / "activity"
+    directory.mkdir(mode=0o700, exist_ok=True, parents=True)
+    key = hashlib.sha256(starling_id.encode()).hexdigest()[:16]
+    now_ns = time.time_ns()
+    stem = f"{int(HOOK_INVOKED_WALL * 10**9):020d}-{key}-{uuid.uuid4().hex}"
+    temp = directory / f".{stem}.tmp"
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+        os.replace(temp, directory / (stem + ".stop.json"))
+        prune_activity(directory, key, now_ns)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def main() -> int:
     if any(arg.startswith("--prompt-") for arg in sys.argv[1:]):
         return prompt_cli(sys.argv[1:])
+    if sys.argv[1:] == ["--activity"]:
+        # Obsolete registrations may still be cached by a running session.
+        return 0
     return run()
 
 
@@ -460,6 +528,11 @@ def dispatch_bridge(payload: dict[str, object], event_name: str) -> int:
         stream.flush()
         os.fsync(stream.fileno())
     temporary.chmod(0o600)
+    if event_name == "Stop":
+        try:
+            record_stop(payload, starling_id)
+        except Exception:
+            pass  # A missing observer marker must never suppress ordinary Stop handling.
     os.replace(temporary, destination)
 
     if event_name not in {
@@ -858,7 +931,7 @@ def host_fallback(command: str) -> None:
 # Like this hook, the companion is installed by the account owner. Resolve it
 # against the hook itself, independent of Claude's current project and sys.path.
 policy_path = Path(__file__).resolve().with_name("starling-host-policy.py")
-if policy_path.is_file():
+if sys.argv[1:] != ["--activity"] and policy_path.is_file():
     exec(compile(policy_path.read_bytes(), str(policy_path), "exec"), globals())
 
 

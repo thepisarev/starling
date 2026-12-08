@@ -529,7 +529,7 @@ class UiLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.status(80)
         self.bridge._inspect_idle_stable = AsyncMock(return_value=self.info)
         started, release = asyncio.Event(), asyncio.Event()
-        async def verify(*args):
+        async def verify(*args, **kwargs):
             started.set()
             await release.wait()
         self.bridge._verify_submitted_control = verify

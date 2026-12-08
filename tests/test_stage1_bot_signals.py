@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import test_attachment_queue as fixtures
+from starling.delivery import QUEUED_REASON
 from starling.starling import StarlingError
 
 
@@ -29,6 +30,29 @@ class DeliverySignalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.reactions[-1], (1, '👌'))
         self.assertEqual(receipt.text, '→ s-one')
         self.assertEqual(len(self.bot.messages), 1)
+
+    async def test_topic_input_keeps_reactions_and_skips_normal_receipt(self):
+        with patch.object(self.bridge, '_topic_target', return_value='s-one'):
+            await self.admit_text()
+        self.assertEqual(self.bot.reactions[-1], (1, '👀'))
+        await self.drain()
+        self.assertEqual(self.bot.reactions[-1], (1, '👌'))
+        self.assertEqual(self.bot.messages, [])
+
+    async def test_topic_input_announces_claude_queue(self):
+        with patch.object(self.bridge, '_topic_target', return_value='s-one'):
+            await self.admit_text()
+        self.starling.send = AsyncMock(side_effect=StarlingError(QUEUED_REASON))
+        await self.drain()
+        self.assertTrue(any('в очереди Claude' in m.text for m in self.bot.messages))
+
+    async def test_topic_input_still_announces_unknown_outcome(self):
+        with patch.object(self.bridge, '_topic_target', return_value='s-one'):
+            await self.admit_text()
+        self.starling.send = AsyncMock(side_effect=StarlingError('starling send timed out'))
+        await self.drain()
+        self.assertTrue(any('неизвестен' in m.text for m in self.bot.messages))
+        self.assertFalse(any(m.text == '→ s-one' for m in self.bot.messages))
 
     async def test_busy_registry_refresh_is_same_claude_session(self):
         await self.admit_text()

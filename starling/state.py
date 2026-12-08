@@ -14,6 +14,7 @@ from contextlib import closing, contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
+from .display import OrderedReplyMatcher
 from .delivery import BLOCKED_CARD_ATTEMPTS, LATE_ACK_SECONDS, QUEUED_REASON, delivery_signals
 from .transcript import AssistantFile, AssistantRecord, PendingTools
 
@@ -145,10 +146,23 @@ class StateStore:
                 delete_at REAL NOT NULL,
                 PRIMARY KEY(chat_id,message_id)
             );
+            CREATE TABLE IF NOT EXISTS topic_attempts (
+                id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL,
+                name TEXT NOT NULL, started REAL NOT NULL, thread_id INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS topic_rate_idx ON topic_attempts(chat_id,started);
+            CREATE TABLE IF NOT EXISTS session_topics (
+                chat_id INTEGER NOT NULL, session_id TEXT NOT NULL,
+                thread_id INTEGER, name TEXT NOT NULL, status TEXT NOT NULL,
+                created_at REAL NOT NULL, attempt_id INTEGER NOT NULL,
+                rename_at REAL, PRIMARY KEY(chat_id,session_id), UNIQUE(chat_id,thread_id)
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS session_topic_attempt_idx ON session_topics(attempt_id);
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            DELETE FROM settings WHERE key GLOB 'work_view:*';
             CREATE TABLE IF NOT EXISTS routes (
                 telegram_message_id INTEGER PRIMARY KEY,
                 session_id TEXT NOT NULL,
@@ -203,6 +217,24 @@ class StateStore:
             CREATE INDEX IF NOT EXISTS delivery_pending_order
                 ON delivery_items(session_id,sequence,created_at,id)
                 WHERE status NOT IN ('sent','cancelled');
+            -- Populate alongside new deliveries. No scan of historical payloads at startup.
+            CREATE TABLE IF NOT EXISTS display_reply_sources (
+                delivery_id TEXT PRIMARY KEY, session TEXT NOT NULL, generation TEXT NOT NULL,
+                origin TEXT NOT NULL, stamp REAL NOT NULL, prompt_end INTEGER,
+                consumed INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS display_recovered_turns (
+                session TEXT NOT NULL, generation TEXT NOT NULL, turn TEXT NOT NULL,
+                delivery_id TEXT NOT NULL, PRIMARY KEY(session,generation,turn)
+            );
+            CREATE TABLE IF NOT EXISTS display_reply_claims (
+                delivery_id TEXT NOT NULL, record_id TEXT NOT NULL,
+                PRIMARY KEY(delivery_id,record_id)
+            );
+            CREATE INDEX IF NOT EXISTS display_source_time
+                ON display_reply_sources(session,generation,origin,stamp);
+            CREATE INDEX IF NOT EXISTS display_source_prompt
+                ON display_reply_sources(session,generation,origin,prompt_end);
             CREATE TABLE IF NOT EXISTS delivery_parts (
                 delivery_id TEXT NOT NULL,
                 part INTEGER NOT NULL,
@@ -296,6 +328,8 @@ class StateStore:
         )
         # Additive migrations preserve pre-queue and earlier queue databases.
         migrations = {
+            "session_topics": {"retry_at": "REAL"},
+            "topic_attempts": {"retried": "INTEGER NOT NULL DEFAULT 0"},
             "transcript_generations": {
                 "incremental": "INTEGER NOT NULL DEFAULT 0", "scan_offset": "INTEGER",
                 "partial_start": "INTEGER", "prompt_end": "INTEGER",
@@ -311,6 +345,7 @@ class StateStore:
                 "same_error_attempts": "INTEGER NOT NULL DEFAULT 0",
                 "next_download_at": "REAL NOT NULL DEFAULT 0", "completed_at": "REAL",
                 "signal_chat_id": "INTEGER", "receipt_message_id": "INTEGER",
+                "input_in_session_topic": "INTEGER NOT NULL DEFAULT 0",
                 "signal_signature": "TEXT NOT NULL DEFAULT ''",
                 "signal_legacy_quiet": "INTEGER NOT NULL DEFAULT 0",
                 "signal_dirty": "INTEGER NOT NULL DEFAULT 1",
@@ -555,12 +590,12 @@ class StateStore:
             return None
         scope = "q.delivery_id=?" if item["delivery_id"] else (
             "q.delivery_id IS NULL AND q.status IN ('pending','blocked') AND q.removed=0")
-        args = (item["signal_chat_id"], item["session_id"])
+        args = (item["signal_chat_id"], item["session_id"], item["input_in_session_topic"])
         if item["delivery_id"]:
             args += (item["delivery_id"],)
         rows = self._attachment_rows(
             "SELECT q.* FROM attachment_queue q WHERE q.signal_chat_id=? AND q.session_id=? "
-            "AND q.signal_legacy_quiet=0 AND (q.receipt_message_id IS NOT NULL OR q.signal_receipt_terminal=1 "
+            "AND q.input_in_session_topic=? AND q.signal_legacy_quiet=0 AND (q.receipt_message_id IS NOT NULL OR q.signal_receipt_terminal=1 "
             "OR q.signal_attempts>0) AND "
             + scope + " ORDER BY " +
             ("q.receipt_message_id IS NULL,q.signal_receipt_terminal," if item["delivery_id"] else "") +
@@ -643,13 +678,31 @@ class StateStore:
         parts = metadata.pop("parts", None)
         if parts is not None:
             metadata["parts"] = []
+        source = metadata.get("source") or {}
         with self._db:
+            if source.get("origin") == "display" and source.get("turn_id"):
+                turn = (session_id, source["claude_session_id"], source["turn_id"])
+                claimed = self._db.execute(
+                    "INSERT OR IGNORE INTO display_recovered_turns VALUES(?,?,?,?)",
+                    (*turn, delivery_id))
+                if not claimed.rowcount:
+                    return self._db.execute(
+                        "SELECT delivery_id FROM display_recovered_turns WHERE session=? AND generation=? AND turn=?",
+                        turn).fetchone()[0]
             inserted = self._db.execute(
                 "INSERT OR IGNORE INTO delivery_items "
                 "(id,session_id,sequence,source_key,payload,created_at) VALUES(?,?,?,?,?,?)",
                 (delivery_id, session_id, sequence, source_key,
                  json.dumps(metadata, ensure_ascii=False), time.time()),
             )
+            if (inserted.rowcount and source.get("reply_normalized")
+                    and source.get("origin") in {"transcript", "stop", "display"}
+                    and source_key.startswith(("record:", "stopped-final:", "hook:", "display:"))):
+                self._db.execute(
+                    "INSERT INTO display_reply_sources(delivery_id,session,generation,origin,stamp,prompt_end) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (delivery_id, session_id, source.get("claude_session_id", ""), source["origin"],
+                     source.get("timestamp") or time.time(), source.get("prompt_end")))
             if inserted.rowcount and parts:
                 self._save_delivery_parts(delivery_id, parts)
         return delivery_id
@@ -688,6 +741,75 @@ class StateStore:
         sql += " ORDER BY session_id,sequence,created_at,id"
         return [self.delivery(row[0]) for row in self._db.execute(sql, args).fetchall()]
 
+    def display_matcher(self, session: str, source: dict) -> OrderedReplyMatcher:
+        """Read only the delivery evidence for this stop, in delivery order."""
+        rows = self._db.execute(
+            "SELECT d.payload FROM display_reply_sources r JOIN delivery_items d ON d.id=r.delivery_id "
+            "WHERE r.session=? AND r.generation=? AND r.origin IN ('transcript','stop','display') "
+            "AND (r.prompt_end=? OR r.stamp BETWEEN ? AND ?) AND d.status!='cancelled' "
+            "ORDER BY d.sequence,d.id",
+            (session, source["claude_session_id"], source.get("prompt_end"),
+             source["turn_start"], source["turn_stop"]))
+        replies = []
+        for (payload,) in rows:
+            other = json.loads(payload)["source"]
+            if other.get("transcript_path") != source["transcript_path"]:
+                continue
+            if (other["origin"] in {"display", "stop"} and other.get("turn_id")
+                    and other["turn_id"] != source.get("turn_id")):
+                continue
+            replies.append(other["reply_normalized"])
+        return OrderedReplyMatcher(replies)
+
+    def owns_reply_text(self, session: str, source: dict, digest: str, *, display_only=False) -> bool:
+        """Claim a recovered message once for a later transcript record (including retries)."""
+        text = source.get("reply_normalized")
+        if not text:
+            return False
+        if not display_only:
+            return self.display_matcher(session, source)(text)
+        identity = source.get("record_id")
+        if not identity:
+            return False
+        # On retry an already queued transcript identity owns its own answer.
+        # It must not also spend one of the later recovery's text occurrences.
+        if self._db.execute(
+                "SELECT 1 FROM delivery_items WHERE session_id=? AND source_key IN (?,?) AND status!='cancelled'",
+                (session, "record:" + identity, "stopped-final:" + identity)).fetchone():
+            return True
+        rows = self._db.execute(
+            "SELECT r.delivery_id,d.payload,r.consumed,c.record_id FROM display_reply_sources r "
+            "JOIN delivery_items d ON d.id=r.delivery_id "
+            "LEFT JOIN display_reply_claims c ON c.delivery_id=r.delivery_id AND c.record_id=? "
+            "WHERE r.session=? AND r.generation=? AND r.origin='display' AND d.status!='cancelled' "
+            "ORDER BY d.sequence",
+            (identity, session, source["claude_session_id"]))
+        for delivery_id, payload, consumed, claimed in rows:
+            other = json.loads(payload)["source"]
+            if other.get("transcript_path") != source["transcript_path"]:
+                continue
+            if claimed == identity:
+                return True
+            stamp = source.get("timestamp") or time.time()
+            same_prompt = other.get("prompt_end") is not None and other["prompt_end"] == source.get("prompt_end")
+            if not same_prompt and not other["turn_start"] <= stamp <= other["turn_stop"]:
+                continue
+            reply = other["reply_normalized"][consumed:]
+            if not reply:
+                continue
+            at = reply.find(text)
+            if at < 0 and reply not in text:
+                continue
+            advance = at + len(text) if at >= 0 else len(reply)
+            with self._db:
+                updated = self._db.execute(
+                    "UPDATE display_reply_sources SET consumed=consumed+? WHERE delivery_id=? AND consumed=?",
+                    (advance, delivery_id, consumed))
+                if updated.rowcount:
+                    self._db.execute("INSERT INTO display_reply_claims VALUES(?,?)", (delivery_id, identity))
+                    return True
+        return False
+
     def has_blocking_deliveries(self, session_id: str) -> bool:
         """Pending items that hold the stream. An 'unknown' item already waits
         for the owner's resend decision and must not freeze new output."""
@@ -719,7 +841,8 @@ class StateStore:
                                  + " WHERE id=? AND (" + " OR ".join(differences) + ")",
                                  (*args, delivery_id, *args))
 
-    def delivery_ack(self, delivery_id: str, part: int, message_id: int) -> None:
+    def delivery_ack(self, delivery_id: str, part: int, message_id: int, *,
+                     displayed_text: str | None = None) -> None:
         row = self._db.execute("SELECT session_id FROM delivery_items WHERE id=?", (delivery_id,)).fetchone()
         if row is None:
             raise ValueError("unknown delivery")
@@ -738,6 +861,8 @@ class StateStore:
                                  (json.dumps(metadata, ensure_ascii=False), delivery_id))
             else:
                 value = json.loads(stored[0])
+            if displayed_text is not None:
+                value["text"] = displayed_text
             value.update(status="sent", message_id=message_id)
             self._db.execute("UPDATE delivery_parts SET payload=? WHERE delivery_id=? AND part=?",
                              (json.dumps(value, ensure_ascii=False), delivery_id, part))
@@ -1024,6 +1149,15 @@ class StateStore:
         )
         self._db.commit()
 
+    def work_view_enabled(self) -> bool:
+        return self.get_setting("work_view_default") == "1"
+
+    def set_work_view(self, enabled: bool) -> None:
+        self.set_setting("work_view_default", "1" if enabled else "0")
+
+    def session_keyboard_enabled(self) -> bool:
+        return self.get_setting("session_keyboard_enabled") != "0"
+
     def active_session(self) -> str | None:
         return self.get_setting("active_session")
 
@@ -1043,6 +1177,16 @@ class StateStore:
         recent = [session_id, *previous][:3]
         self.set_setting("active_session", session_id)
         self.set_setting("recent_sessions", ",".join(recent))
+        # Any new choice supersedes the notice about an automatic switch.
+        self._db.execute("DELETE FROM settings WHERE key='auto_switch'")
+        self._db.commit()
+
+    def owner_activity(self) -> dict[str, float]:
+        """When the owner last sent anything (text, voice, file) to each session."""
+        rows = self._db.execute(
+            "SELECT session_id, MAX(created_at) FROM attachment_queue GROUP BY session_id"
+        ).fetchall()
+        return {str(row[0]): float(row[1]) for row in rows if row[1] is not None}
 
     def clear_active_session(self, session_id: str) -> None:
         if self.active_session() != session_id:
@@ -1229,6 +1373,15 @@ class StateStore:
         )
         self._db.commit()
         return token
+
+    def status_action(self, action: str, payload: dict[str, object]) -> str:
+        """Repeated status views share the same currently actionable button."""
+        row = self._db.execute(
+            "SELECT token FROM action_tokens WHERE action=? AND payload=? "
+            "AND expires_at>? AND group_id IS NULL LIMIT 1",
+            (action, json.dumps(payload, ensure_ascii=False), time.time()),
+        ).fetchone()
+        return row[0] if row else self.create_action(action, payload)
 
     def consume_action(self, token: str) -> tuple[str, dict[str, object]] | None:
         row = self._db.execute(
@@ -1419,6 +1572,121 @@ class StateStore:
         names = [column[0] for column in cursor.description]
         return [dict(zip(names, row)) for row in cursor.fetchall()]
 
+    def topics(self, chat_id: int) -> list[dict]:
+        return self._attachment_rows("SELECT * FROM session_topics WHERE chat_id=? "
+                                     "AND status IN ('open','closing','closed')", (chat_id,))
+
+    def topic(self, chat_id: int, session_id: str) -> dict | None:
+        rows = self._attachment_rows("SELECT * FROM session_topics WHERE chat_id=? AND session_id=?",
+                                     (chat_id, session_id))
+        return rows[0] if rows else None
+
+    def topic_by_thread(self, chat_id: int, thread_id: int) -> dict | None:
+        rows = self._attachment_rows("SELECT * FROM session_topics WHERE chat_id=? AND thread_id=? "
+                                     "AND status IN ('open','closing','closed')", (chat_id, thread_id))
+        return rows[0] if rows else None
+
+    def topic_delivery_pending(self, session_id: str) -> bool:
+        if (self.cursor(session_id) or {}).get("pending") or self.has_blocking_deliveries(session_id):
+            return True
+        return self._db.execute(
+            "SELECT 1 FROM attachment_queue WHERE session_id=? AND signal_dirty=1 "
+            "AND signal_chat_id IS NOT NULL LIMIT 1", (session_id,)
+        ).fetchone() is not None
+
+    def can_begin_topic(self, chat_id: int, session_id: str, now: float) -> bool:
+        row = self.topic(chat_id, session_id)
+        if row and row["status"] == "pending":
+            if row["retry_at"] is not None or now < row["created_at"] + 120:
+                return False
+        elif row and row["status"] not in {"rejected", "deleted"}:
+            return False
+        count = self._db.execute("SELECT count(*) FROM topic_attempts WHERE chat_id=? "
+                                 "AND started>?", (chat_id, now - 60)).fetchone()[0]
+        return count < 5
+
+    def begin_topic(self, chat_id: int, session_id: str, name: str, now: float) -> int | None:
+        """Commit the intent and spend its rate-limit slot before contacting Telegram."""
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            if not self.can_begin_topic(chat_id, session_id, now):
+                return None
+            row = self.topic(chat_id, session_id)
+            if row and row["status"] == "pending":
+                attempt = row["attempt_id"]
+                self._db.execute("UPDATE session_topics SET retry_at=? WHERE attempt_id=?", (now, attempt))
+                # The original attempt is already outside the one-minute rate
+                # window. Its journal row may even have expired during downtime.
+                self._db.execute("INSERT OR REPLACE INTO topic_attempts(id,chat_id,name,started,retried) "
+                                 "VALUES(?,?,?,?,1)", (attempt, chat_id, row["name"], now))
+                logging.getLogger(__name__).warning(
+                    "Retrying unconfirmed topic creation for %s once; a duplicate topic is possible", session_id
+                )
+                return attempt
+            self._db.execute("DELETE FROM topic_attempts WHERE chat_id=? AND started<=? "
+                             "AND thread_id IS NULL AND retried=0 AND id NOT IN "
+                             "(SELECT attempt_id FROM session_topics WHERE chat_id=?)",
+                             (chat_id, now - 60, chat_id))
+            # Active mappings outlive the seven-day attempt journal. SQLite's
+            # implicit rowid allocator would reuse their IDs after pruning.
+            attempt = self._db.execute(
+                "SELECT 1 + MAX(COALESCE((SELECT MAX(id) FROM topic_attempts), 0), "
+                "COALESCE((SELECT MAX(attempt_id) FROM session_topics), 0))"
+            ).fetchone()[0]
+            self._db.execute("INSERT INTO topic_attempts(id,chat_id,name,started) "
+                             "VALUES(?,?,?,?)", (attempt, chat_id, name, now))
+            self._db.execute("INSERT OR REPLACE INTO session_topics "
+                             "(chat_id,session_id,name,status,created_at,attempt_id) "
+                             "VALUES(?,?,?,'pending',?,?)", (chat_id, session_id, name, now, attempt))
+            return attempt
+
+    def finish_topic(self, attempt: int, thread_id: int) -> int | None:
+        with self._db:
+            self._db.execute("UPDATE session_topics SET status='open',thread_id=? "
+                             "WHERE attempt_id=? AND status='pending'", (thread_id, attempt))
+            self._db.execute("UPDATE topic_attempts SET thread_id=? WHERE id=?", (thread_id, attempt))
+            row = self._db.execute("SELECT thread_id FROM session_topics WHERE attempt_id=?",
+                                   (attempt,)).fetchone()
+            return row[0] if row else None
+
+    def recover_topic(self, chat_id: int, thread_id: int, name: str, created: float | None) -> None:
+        """Match a trusted creation service message only to an unambiguous intent."""
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            if self._db.execute(
+                    "SELECT 1 FROM session_topics WHERE chat_id=? AND thread_id=? UNION ALL "
+                    "SELECT 1 FROM topic_attempts WHERE chat_id=? AND thread_id=? LIMIT 1",
+                    (chat_id, thread_id, chat_id, thread_id)).fetchone():
+                return
+            rows = self._db.execute("SELECT attempt_id,created_at FROM session_topics WHERE chat_id=? "
+                                    "AND status='pending' AND name=?", (chat_id, name)).fetchall()
+            if len(rows) != 1:
+                return
+            attempt, started = rows[0]
+            if created is not None and created < int(started):
+                return
+            # Another retried creation can still emit a second service message
+            # with this name after its canonical thread has been bound.
+            if self._db.execute("SELECT 1 FROM topic_attempts WHERE chat_id=? AND name=? "
+                                "AND retried=1 AND id!=?", (chat_id, name, attempt)).fetchone():
+                return
+            self.finish_topic(attempt, thread_id)
+
+    def set_topic_status(self, attempt: int, old: str, new: str) -> bool:
+        with self._db:
+            return bool(self._db.execute("UPDATE session_topics SET status=? "
+                                         "WHERE attempt_id=? AND status=?", (new, attempt, old)).rowcount)
+
+    def begin_topic_rename(self, attempt: int, now: float) -> bool:
+        with self._db:
+            return bool(self._db.execute("UPDATE session_topics SET rename_at=? WHERE attempt_id=? "
+                                         "AND (rename_at IS NULL OR rename_at<=?)",
+                                         (now, attempt, now - 60)).rowcount)
+
+    def save_topic_name(self, attempt: int, name: str) -> None:
+        with self._db:
+            self._db.execute("UPDATE session_topics SET name=? WHERE attempt_id=?", (name, attempt))
+
     def session_title(self, session_id: str, title: str | None = None) -> str:
         """One durable naming policy for every ingress and deferred route."""
         key = "session_title:" + session_id
@@ -1443,6 +1711,7 @@ class StateStore:
         update_id: int | None = None, inbox_only: bool = False,
         kind: str = "attachment", original_name: str = "",
         question_route: dict | None = None, reply_to_message_id: int | None = None,
+        input_in_session_topic: bool = False,
     ) -> dict:
         previous = self._attachment_rows(
             "SELECT * FROM attachment_batches WHERE session_id=? ORDER BY id DESC LIMIT 1",
@@ -1471,12 +1740,12 @@ class StateStore:
             batch_id = int(cursor.lastrowid)
         inserted = self._db.execute(
             "INSERT INTO attachment_queue(batch_id,session_id,path,label,caption,"
-            "telegram_message_id,media_group_id,created_at,file_id,update_id,inbox_only,kind,download_status,original_name,question_route,reply_to_message_id) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "telegram_message_id,media_group_id,created_at,file_id,update_id,inbox_only,kind,download_status,original_name,question_route,reply_to_message_id,input_in_session_topic) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (batch_id, session_id, str(path), label, caption, telegram_message_id,
              media_group_id, current, file_id, update_id, int(inbox_only), kind,
              "pending" if file_id else "ready", original_name or label,
-             json.dumps(question_route, ensure_ascii=False) if question_route is not None else None, reply_to_message_id),
+             json.dumps(question_route, ensure_ascii=False) if question_route is not None else None, reply_to_message_id, int(input_in_session_topic)),
         )
         self._db.execute(
             "UPDATE attachment_queue SET queue_order=(SELECT COALESCE(MAX(queue_order),0)+1 "
@@ -1510,6 +1779,7 @@ class StateStore:
         *, file_id: str | None, inbox_only: bool = False, title: str | None = None,
         original_name: str = "", kind: str = "attachment",
         question_route: dict | None = None, reply_to_message_id: int | None = None,
+        input_in_session_topic: bool = False,
         now: float | None = None,
     ) -> dict | None:
         """Persist the intent and claim in one FULL-synchronous SQLite transaction."""
@@ -1530,7 +1800,7 @@ class StateStore:
                 session_id, path, label, caption, telegram_message_id, media_group_id,
                 title=title, current=current, file_id=file_id, update_id=update_id,
                 inbox_only=inbox_only, original_name=original_name, kind=kind, question_route=question_route,
-                reply_to_message_id=reply_to_message_id,
+                reply_to_message_id=reply_to_message_id, input_in_session_topic=input_in_session_topic,
             )
 
     def enqueue_attachment_text(
@@ -1871,6 +2141,7 @@ class StateStore:
     def prune_attachment_history(self, *, now: float | None = None, retention_days: int = 7) -> None:
         current = time.time() if now is None else now
         with self._db:
+            self._db.execute("DELETE FROM topic_attempts WHERE started<?", (current - 7 * 86400,))
             # Fold old payload rows into small counters, even if one file in
             # their batch is still waiting. Keep immutable delivery prompts while
             # any surviving queue row references their id.

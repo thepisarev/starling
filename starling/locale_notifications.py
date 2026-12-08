@@ -1,6 +1,10 @@
 """Telegram delivery, hook cards and command menu translations."""
 
 RU = {
+    "step.command": "команда",
+    "work.thinking": "думает",
+    "work.ended": "Ход завершён",
+    "work.minutes": "{minutes} мин",
     "input.text": "Текст",
     "question.closed_saved": "Исходный вопрос уже изменился или закрыт; ответ не отправлен. Текст сохранён в /queue. Там можно явно перенести его в живую сессию.",
     "question.json_invalid": "Нужен корректный JSON-объект. /cancel — отказаться.",
@@ -128,6 +132,10 @@ RU = {
 }
 
 EN = {
+    "step.command": "command",
+    "work.thinking": "thinking",
+    "work.ended": "Turn finished",
+    "work.minutes": "{minutes} min",
     "input.text": "Text",
     "question.closed_saved": "This question has changed or closed. Your answer is saved in /queue. Open the queue to move it to a live session.",
     "question.json_invalid": "Enter a valid JSON object, or use /cancel.",

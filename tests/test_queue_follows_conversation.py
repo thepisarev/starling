@@ -75,12 +75,20 @@ class QueueFollowsConversationTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_an_unrelated_live_session_never_receives_the_queue(self):
-        self.starling.sessions = {"s-one": False, "s-two": True}
+        # Queued while s-one was the live recipient; s-one stops before delivery.
+        self.starling.sessions = {"s-one": True, "s-two": True}
         await self.text(1, "только своей беседе")
+        self.starling.sessions = {"s-one": False, "s-two": True}
         await self.drain()
         self.assertEqual(self.items()[0]["session_id"], "s-one")
         self.assertEqual(self.items()[0]["status"], "blocked")
         self.assertFalse(self.starling.calls)
+
+    async def test_new_message_after_a_confirmed_stop_goes_to_the_live_session(self):
+        self.starling.sessions = {"s-one": False, "s-two": True}
+        await self.text(1, "новое после закрытия")
+        self.assertEqual(self.items()[0]["session_id"], "s-two")
+        self.assertEqual(self.bridge.state.active_session(), "s-two")
 
     async def test_manual_reassign_moves_messages_marked_unavailable(self):
         self.starling.sessions = {"s-one": False}

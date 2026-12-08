@@ -1,6 +1,12 @@
 """Session controls, queues and interactive replies."""
 
 EN = {
+    "bridge.display.parser_ok": "MessageDisplay parser self-check passed.",
+    "bridge.display.parser_failed": "MessageDisplay parser self-check failed.",
+    "bridge.display.version": "{session} · Claude Code {version} · consecutive turns without parsed MessageDisplay: {missing}/{threshold} · tool turns without parsed events: {tools}/{threshold}",
+    "bridge.display.version_pending": "Waiting for the Claude Code version from a live transcript.",
+    "bridge.display.tool_warning": "Claude Code {version} used tools in three turns without a readable tool event. Work cards may be incomplete.",
+    "bridge.display.upgrade_warning": "After the Claude Code update to {version}, recovery and cards are unavailable. The bridge continues to deliver from the transcript.",
     "bridge.action.cancel": "Cancel",
     "bridge.action.unknown": "Unknown action or expired button.",
     "bridge.audit.ambiguous_arguments": "ambiguous slash-command arguments",
@@ -92,6 +98,8 @@ EN = {
         "Voice: {voice}\n"
         "Forward photos, videos, and files to this bot."
     ),
+    "bridge.display.status": "/recovery {mode} · MessageDisplay mismatches: {count}",
+    "bridge.display.recovered": "recovered: Claude Code did not write this to the transcript",
     "bridge.help.commands": (
         "{bridge_name} commands\n"
         "\n"
@@ -110,6 +118,8 @@ EN = {
         "/file PATH — download a workspace file\n"
         "/inbox — collect files without starting a turn\n"
         "/queue — view queued attachments and retry delivery\n"
+        "/recovery on|off — restore missing replies (default off)\n"
+        "/settings — live work, session topics, topic sidebar and bottom session keyboard\n"
         "/off — pause Telegram delivery\n"
         "/on — resume delivery and catch up\n"
         "/stop — stop the session after confirmation\n"
@@ -356,6 +366,16 @@ EN = {
         "\n"
         "Context: {percentage}%"
     ),
+    "bridge.settings.title": "Settings",
+    "bridge.settings.live": "Show work live",
+    "bridge.settings.topics": "Session topics",
+    "bridge.settings.sidebar": "Topic sidebar",
+    "bridge.settings.keyboard": "Bottom session keyboard",
+    "bridge.settings.keyboard_off": "Session keyboard hidden.",
+    "bridge.settings.cloud_error": "Could not reach Telegram settings. Try again.",
+    "bridge.work_view.usage": "Use /v, /v on or /v off.",
+    "bridge.work_view.all_on": "Work view enabled for all current and future sessions.",
+    "bridge.work_view.all_off": "Work view disabled for all current and future sessions.",
     "bridge.status.not_running": "not running",
     "bridge.status.overview": (
         "{title}\n"
@@ -371,6 +391,12 @@ EN = {
 }
 
 RU = {
+    "bridge.display.parser_ok": "Самопроверка разбора MessageDisplay прошла.",
+    "bridge.display.parser_failed": "Ошибка самопроверки разбора MessageDisplay.",
+    "bridge.display.version": "{session} · Claude Code {version} · ходов подряд без разобранного MessageDisplay: {missing}/{threshold} · ходов с инструментами без событий: {tools}/{threshold}",
+    "bridge.display.version_pending": "Ожидаю версию Claude Code из расшифровки активной сессии.",
+    "bridge.display.tool_warning": "После обновления Claude Code до {version} три хода с инструментами прошли без событий. В карточках могут пропасть шаги.",
+    "bridge.display.upgrade_warning": "После обновления Claude Code до {version} досылка и карточки не работают. Мост по-прежнему доставляет ответы из расшифровки.",
     "bridge.action.cancel": "Отмена",
     "bridge.action.unknown": "Неизвестное действие или старая кнопка.",
     "bridge.audit.ambiguous_arguments": "ambiguous slash-command arguments",
@@ -462,6 +488,8 @@ RU = {
         "Голос: {voice}\n"
         "Фото, видео и файлы можно пересылать боту"
     ),
+    "bridge.display.status": "/recovery {mode} · Расхождения MessageDisplay: {count}",
+    "bridge.display.recovered": "восстановлено: Claude Code не записал это в расшифровку",
     "bridge.help.commands": (
         "Управление {bridge_name}:\n"
         "\n"
@@ -480,7 +508,9 @@ RU = {
         "/file путь — скачать файл из рабочей папки\n"
         "/inbox — складывать файлы в папку без хода Claude\n"
         "/queue — очередь вложений и повтор доставки\n"
-        "/off — не дублировать работу в Telegram\n"
+        "/recovery on|off — досылать пропущенные ответы (по умолчанию выключено)\n"
+        "/settings — показ работы вживую, ветки по сессиям, боковая панель веток и нижняя клавиатура сессий\n"
+        "/off — приостановить доставку сообщений в Telegram\n"
         "/on — снова получать сообщения и подхватить историю\n"
         "/stop — остановить с подтверждением\n"
         "/health — состояние моста и сервера\n"
@@ -726,6 +756,16 @@ RU = {
         "\n"
         "Контекст: {percentage}%"
     ),
+    "bridge.settings.title": "Настройки",
+    "bridge.settings.live": "Показывать работу вживую",
+    "bridge.settings.topics": "Ветки по сессиям",
+    "bridge.settings.sidebar": "Боковая панель веток",
+    "bridge.settings.keyboard": "Нижняя клавиатура сессий",
+    "bridge.settings.keyboard_off": "Нижняя клавиатура сессий скрыта.",
+    "bridge.settings.cloud_error": "Не удалось получить настройки Telegram. Попробуй ещё раз.",
+    "bridge.work_view.usage": "Используй /v, /v on или /v off.",
+    "bridge.work_view.all_on": "Показ работы включён для всех текущих и новых сессий.",
+    "bridge.work_view.all_off": "Показ работы выключен для всех текущих и новых сессий.",
     "bridge.status.not_running": "не запущен",
     "bridge.status.overview": (
         "{title}\n"
