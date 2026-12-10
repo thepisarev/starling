@@ -1301,8 +1301,16 @@ class Bridge:
         for sid in dict.fromkeys(proof["session_id"] for proof in self.stopped_final_deliveries.values()):
             await self._drain_deliveries(application, sid)
 
+    SETTLED_CARD_SECONDS = 5
+
+    def _retire_messages(self, chat_id: int, *message_ids: int) -> None:
+        """Owner 09.12: a settled card and its answer leave the chat in a few seconds."""
+        at = time.time() + self.SETTLED_CARD_SECONDS
+        for message_id in message_ids:
+            self.state.schedule_message_delete(chat_id, message_id, at)
+
     def _mark_dismissable(self, update: Update, *notices: Any) -> None:
-        """A settled approval card and its notices go away on any owner reaction."""
+        """A settled approval card and its notices go away by themselves, or at once on a reaction."""
         chat_id = getattr(getattr(update, "effective_chat", None), "id", None)
         card = getattr(getattr(update, "effective_message", None), "message_id", None)
         ids = [i for i in (card, *(getattr(n, "message_id", None) for n in notices)) if isinstance(i, int)]
@@ -1311,6 +1319,7 @@ class Bridge:
         group = json.dumps(sorted(set(ids)))
         for message_id in ids:
             self.state.set_setting(f"dismiss:{chat_id}:{message_id}", group)
+        self._retire_messages(chat_id, *ids)
 
     async def on_reaction(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         reaction = getattr(update, "message_reaction", None)
@@ -10299,6 +10308,13 @@ class Bridge:
     def _invalidate_waiting_card(self, session_id: str) -> None:
         self.state.invalidate_action_group(self._waiting_action_group(session_id))
         self.state.set_setting(f"waiting_card_id:{session_id}", "")
+        # The question in the terminal is settled or replaced: its card goes.
+        address = self.state.get_setting(f"waiting_card_message:{session_id}") or ""
+        if address:
+            self.state.set_setting(f"waiting_card_message:{session_id}", "")
+            chat, _, message = address.partition(":")
+            if chat.lstrip("-").isdigit() and message.isdigit():
+                self._retire_messages(int(chat), int(message))
 
     def _waiting_card_is_current(self, session_id: str, payload: dict[str, object]) -> bool:
         card_id = payload.get("waiting_card_id")
@@ -10563,7 +10579,9 @@ class Bridge:
             raise
         self.state.remember_route(sent.message_id, session_id)
         if not self._waiting_card_is_current(session_id, common):
+            self._retire_messages(chat_id, sent.message_id)
             return  # An owner action has already invalidated this snapshot.
+        self.state.set_setting(f"waiting_card_message:{session_id}", f"{chat_id}:{sent.message_id}")
         if not reminder:
             self.state.set_setting(alert_at_key, str(now))
         self.state.set_setting(reminders_key, str(reminder))

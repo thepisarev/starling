@@ -42,6 +42,15 @@ class DismissOnReactionTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.state.close()
         self.temp.cleanup()
 
+    async def test_settled_card_and_notice_leave_by_themselves(self) -> None:
+        # Owner 09.12: a settled card should disappear a few seconds after it worked.
+        import time as clock
+        self.assertEqual(self.bridge.state.pending_message_deletes(now=clock.time()), [])
+        due = self.bridge.state.pending_message_deletes(now=clock.time() + 6)
+        self.assertEqual(sorted(item["message_id"] for item in due), [10, 11])
+        await self.bridge._delete_expired_messages(self.bot, now=clock.time() + 6)
+        self.assertEqual(sorted(self.bot.deleted), [10, 11])
+
     async def test_owner_reaction_on_the_card_removes_card_and_notice(self) -> None:
         await self.bridge.on_reaction(reaction(1, 10, ["👍"]), self.context)
         self.assertEqual(sorted(self.bot.deleted), [10, 11])
