@@ -107,7 +107,6 @@ class UiLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.bridge._stop_attachment_tasks()
-        await self.bridge._stop_voice_task()
         self.bridge.state.close()
         self.temp.cleanup()
 
@@ -586,13 +585,15 @@ class UiLifecycleTests(unittest.IsolatedAsyncioTestCase):
             path.write_bytes(b"voice")
         self.bridge._save_telegram_file = save
         self.bridge.whisper.transcribe = AsyncMock(return_value="Recognized words")
-        self.bridge._handle_user_text = AsyncMock()
         update = self.update()
-        route = {"session_id": "s-one"}
-        await self.bridge._process_voice(update, self.bot, SimpleNamespace(file_id="voice"), route)
+        update.update_id = 10
+        update.effective_message.voice = SimpleNamespace(file_id="voice", duration=2, file_size=5)
+        await self.bridge.voice(update, self.app)
+        item = self.bridge.state.attachment_for_message(10)
+        await self.bridge._download_attachment(self.bot, item)
         voice = self.bot.sent[-1]
         self.assertEqual(voice.text, "🎤 Recognized words")
-        self.bridge._handle_user_text.assert_awaited_once_with(update, "Recognized words", route=route)
+        self.assertEqual(self.bridge.state.attachment_for_message(10)["caption"], "Recognized words")
         await self.bridge._delete_expired_messages(self.bot, now=time.time() + 1000)
         self.assertNotIn(voice.message_id, self.bot.deleted)
 

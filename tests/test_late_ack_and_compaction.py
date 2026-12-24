@@ -1,13 +1,17 @@
 """A paste during /compact waits; a late hook row settles an uncertain send."""
 
 import asyncio
+import hashlib
+import json
 import tempfile
 import time
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
+from bridge_paths import bridge_script
 import test_attachment_queue as fixtures
+from starling.fast_send import FastSender
 from starling.starling import StarlingError
 
 
@@ -234,3 +238,115 @@ class LateAckAndCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bridge.state.uncertain_attachment_deliveries(batch_id), [])
         self.assertEqual(self.bridge.state.queued_attachment_sessions(), ["s-one"])
         self.assertEqual(self.bridge.state.pending_attachment_sessions(), [])
+
+    async def test_restart_closes_lone_insertion_before_first_signal_even_after_resume(self):
+        import hashlib
+        import json
+        from unittest.mock import AsyncMock
+        from starling.fast_send import FastSender
+
+        state = self.bridge.state
+        state.enqueue_attachment_text("s-one", "да")
+        delivery = state.prepare_attachment_delivery("s-one", force=True)
+        key = delivery["id"]
+        self.assertTrue(state.start_attachment_delivery(key))
+        root = Path(self.temp.name) / "kzc"
+        directory = root / "sessions/deliveries/s-one"
+        directory.mkdir(parents=True)
+        receipt = dict(session_id="s-one", delivery_id=key, phase="accepted", accepted=True,
+                       payload_sha256=hashlib.sha256(delivery["prompt"].encode()).hexdigest(),
+                       prompt_base=9, ack_source="UserPromptSubmit", ack_seq=10)
+        (directory / f"{key}.json").write_text(json.dumps(receipt))
+        state.recover_attachment_insertions()
+        state.reassign_attachments("s-one", "s-two", title="same conversation", follow=True)
+        self.assertEqual(state.queued_attachment_sessions(), ["s-two"])
+        self.assertEqual(state.pending_attachment_sessions(), [])
+        self.bridge.attachment_prune_at = time.time() + 3600
+        with patch.object(state, "attachment_batches", return_value=[]):
+            self.assertTrue(self.bridge._watch_phase_needed("schedule_attachment_queue", []))
+        self.bridge.receipt_reader = FastSender(root, root / "hook-unavailable")
+        observed = []
+
+        async def first_signal(bot):
+            observed.append(self.items()[0]["status"])
+
+        self.starling.recover_control_sends = AsyncMock(return_value=[])
+        self.starling.recover_sends = AsyncMock(return_value=[])
+        self.starling.close = AsyncMock()
+        with patch.object(self.bridge, "_sync_delivery_signals", first_signal):
+            try:
+                await self.bridge.start_background(self.bot)
+                self.assertEqual(observed, ["delivered"])
+                self.assertIsNone(state.resolve_uncertain_attachment(key, "resend"))
+                self.assertFalse(self.starling.calls)
+            finally:
+                await self.bridge.stop_background()
+
+    async def test_resend_checks_original_journal_after_resume(self):
+        state = self.bridge.state
+        state.enqueue_attachment_text("s-one", "да")
+        delivery = state.prepare_attachment_delivery("s-one", force=True)
+        key = delivery["id"]
+        self.assertTrue(state.start_attachment_delivery(key))
+        state.recover_attachment_insertions()
+        state.reassign_attachments("s-one", "s-two", title="same conversation", follow=True)
+        fast = self.bridge.starling.fast = Mock(adopt_late=Mock(return_value=7))
+        await self.bridge._attachment_action(self.update(), "attachment_resolve",
+                                             {"delivery_id": key, "choice": "resend"})
+        self.assertEqual(fast.adopt_late.call_args.args[:2], ("s-one", key))
+        self.assertEqual([row["status"] for row in self.items()], ["delivered"])
+        self.bridge._schedule_attachment_queue.assert_not_called()
+
+    async def test_resend_adopts_a_late_shell_receipt_without_claude_id(self):
+        state = self.bridge.state
+        state.enqueue_attachment_text("s-one", "после компакции")
+        delivery = state.prepare_attachment_delivery("s-one", force=True)
+        key, prompt = delivery["id"], delivery["prompt"]
+        self.assertTrue(state.start_attachment_delivery(key))
+        state.recover_attachment_insertions()
+        state.reassign_attachments("s-one", "s-two", title="same conversation", follow=True)
+
+        root = Path(self.temp.name).resolve() / "kzc"
+        directory = root / "sessions/deliveries/s-one"
+        directory.mkdir(parents=True)
+        self.bridge.receipt_reader = FastSender(root, bridge_script("libexec/kzc-hook"))
+        hook = self.bridge.receipt_reader.hook()
+        wall, mono = time.time() - 30, time.monotonic_ns() - 30_000_000_000
+        window = dict(paste_wall=wall, enter_wall=wall, until_wall=wall + 12,
+                      paste_mono=mono, enter_mono=mono, until_mono=mono + 12_000_000_000)
+        receipt = dict(session_id="s-one", delivery_id=key, phase="pasting", accepted=False,
+                       pre_marker={}, post_marker=None, payload_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
+                       prompt_base=0, prompt_sha256=hook.prompt_digest(prompt),
+                       claude_session_id="", prompt_window=window)
+        (directory / f"{key}.json").write_text(json.dumps(receipt))
+        with patch.dict("os.environ", {"KZC_STATE_DIR": str(root)}):
+            hook.HOOK_INVOKED_WALL, hook.HOOK_INVOKED_MONOTONIC_NS = time.time(), time.monotonic_ns()
+            payload = {"prompt": prompt, "session_id": "claude-1"}
+            hook.acknowledge_delivery(payload, "s-two")
+            hook.acknowledge_delivery(payload, "s-one")
+            await self.bridge._attachment_action(self.update(), "attachment_resolve",
+                                                 {"delivery_id": key, "choice": "resend"})
+            with hook.prompt_journal("s-one") as (_, rows):
+                self.assertEqual(rows[0].get("claimed_by"), key)
+            with hook.prompt_journal("s-two") as (_, rows):
+                self.assertIsNone(rows[0].get("claimed_by"))
+        self.assertEqual([row["status"] for row in self.items()], ["delivered"])
+        self.assertIsNone(state.resolve_uncertain_attachment(key, "resend"))
+        self.bridge._schedule_attachment_queue.assert_not_called()
+
+    async def test_interrupted_queued_hint_survives_restart_until_hook(self):
+        from starling.delivery import QUEUED_REASON
+        from starling.fast_send import Unproven
+        state = self.bridge.state
+        state.enqueue_attachment_text("s-one", "подожди")
+        delivery = state.prepare_attachment_delivery("s-one", force=True)
+        key = delivery["id"]
+        self.assertTrue(state.start_attachment_delivery(key))
+        state.recover_attachment_insertions()
+        self.bridge.starling.fast = Mock(adopt_late=Mock(side_effect=[Unproven(QUEUED_REASON), 7]))
+        await self.bridge._adopt_late_acknowledgments(None, "s-one")
+        self.assertEqual(self.items()[0]["last_error"], QUEUED_REASON)
+        self.assertIsNone(state.resolve_uncertain_attachment(key, "resend"))
+        await self.drain()
+        self.assertEqual(self.items()[0]["status"], "delivered")
+        self.assertFalse(self.starling.calls)

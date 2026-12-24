@@ -55,7 +55,6 @@ class CommandRoutingTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def asyncTearDown(self):
-        await self.bridge._stop_voice_task()
         await self.bridge._stop_attachment_tasks()
         self.bridge.state.close()
         self.directory.cleanup()

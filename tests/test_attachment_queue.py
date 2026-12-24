@@ -387,6 +387,22 @@ class AttachmentQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item["status"], "delivered")
         self.assertIn(item["path"], self.starling.calls[0][1])
 
+    async def test_identical_failures_refresh_retry_target_only_for_displayed_item(self):
+        state = self.bridge.state
+        state.set_owner_chat(100)
+        rows = [state.claim_attachment(i, "s-one", f"/file-{i}", "file", "", i, file_id=str(i))
+                for i in (1, 2)]
+        for row in rows:
+            state.finish_attachment_download(row["id"], "same failure", permanent=True)
+        self.assertEqual(rows[0]["batch_id"], rows[1]["batch_id"])
+        for index, row in enumerate(rows):
+            with patch("starling.bot.time.time", return_value=time.time() + 10 * (index + 1)):
+                await self.bridge._update_attachment_summaries(self.bot)
+            token = self.cards()[0].reply_markup.inline_keyboard[0][0].callback_data.removeprefix("action:")
+            _, payload = state.consume_action(token)
+            self.assertEqual(payload["item_ids"], [row["id"]])
+            state.clear_attachments("s-one", item_ids=[row["id"]])
+
     async def test_permanent_download_failure_does_not_block_later_file_or_text(self):
         save = self.bridge._save_telegram_file
         async def fail_one(bot, file_id, path):
@@ -416,7 +432,10 @@ class AttachmentQueueTests(unittest.IsolatedAsyncioTestCase):
         # leaving the retry scheduled on its normal wake timer.
         await self.settle_workers()
         with patch("starling.bot.time.time", return_value=1020):
-            await self.bridge._run_action(self.update(99), "attachment_retry", {"session_id": "s-one"})
+            token = summary.reply_markup.inline_keyboard[0][0].callback_data.removeprefix("action:")
+            action, payload = self.bridge.state.consume_action(token)
+            self.assertEqual(payload["item_ids"], [items[0]["id"]])
+            await self.bridge._run_action(self.update(99), action, payload)
             await self.settle_workers()
         self.assertEqual(self.items()[0]["status"], "delivered")
 
@@ -1162,7 +1181,8 @@ class AttachmentQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.items()[0]["status"], "uncertain")
         self.assertEqual(self.bridge.state.uncertain_attachment_deliveries(self.items()[0]["batch_id"])[0]["id"], delivery_id)
         self.assertEqual(self.bridge.state.pending_attachment_sessions(), [])
-        self.assertIsNone(self.bridge.state.attachment_next_wake("s-one", now=1010))
+        # Wake only to check the receipt. No retry can pass the uncertain head.
+        self.assertEqual(self.bridge.state.attachment_next_wake("s-one", now=1010), 1015)
         await self.receive(2, at=1005, group="album")
         self.bridge.state.enqueue_attachment_text("s-one", "later text", now=1005)
         self.assertTrue(self.bridge.state.has_pending_attachments("s-one"))
@@ -1176,7 +1196,8 @@ class AttachmentQueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.items()[0]["delivery_id"], delivery_id)
         self.assertEqual([b.text for row in self.cards()[0].reply_markup.inline_keyboard for b in row],
                          ["Дослать заново", "Уже дошло", "Убрать", "Почему не уходит?"])
-        self.assertIsNone(self.bridge.state.attachment_next_wake("s-one", now=2001))
+        self.assertEqual(self.bridge.state.attachment_next_wake("s-one", now=2001), 2006)
+        self.assertIsNone(self.bridge.state.attachment_next_wake("s-one", now=3000))
 
     async def test_several_uncertain_rows_follow_queue_order_and_name_their_file(self):
         positions = {"late": (9, "b.png"), "early": (2, "a.png")}

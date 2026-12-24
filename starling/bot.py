@@ -93,10 +93,10 @@ except ModuleNotFoundError as error:
     if error.name != __package__ + ".hook_drift":
         raise
     project_family = None
-from .fast_send import FastSender
+from .fast_send import FastSender, Unproven
 from .starling import StarlingClient, StarlingControlNotSent, StarlingControlRejected, StarlingError, StarlingNotSent, StarlingSpawnError, claude_is_free
 from .topics import TopicManager, is_topic_rejection
-from .state import StateStore
+from .state import ATTACHMENT_PROMPT_BYTES, StateStore
 from .transcript import (
     AssistantFile,
     AssistantRecord,
@@ -123,6 +123,7 @@ from .voice import AUDIO_TYPES, GroqWhisper, TemporaryTranscriptionError, Transc
 
 logger = logging.getLogger(__name__)
 MAX_TELEGRAM_TEXT = 3800
+CONTROL_RECHECK_SECONDS = 5.0
 # Pace background messages for one private chat, with headroom for owner commands.
 OUTGOING_INTERVAL = 1.0
 OUTGOING_MINUTE_LIMIT = 50
@@ -288,10 +289,11 @@ class Bridge:
         # Only eligibility/generation/watermark checks may retire them.
         self.registry_available = False
         self.active_transcript_claims: set[str] = set()
-        self.stopped_final_deliveries: dict[str, dict[str, str]] = {}
+        self.stopped_final_deliveries = self.state.stopped_finals()
+        self.unverified_finals = set(self.stopped_final_deliveries)
         self.outbox_cutovers: dict[str, float] = {}
         self.live_owners: dict[str, dict[str, Any]] | None = None
-        self.confirmed_owner_ids: set[str] = set(self.state.cursors()) | {item["session_id"] for item in self.state.deliveries()}
+        self.confirmed_owner_ids: set[str] = set(self.state.cursors()) | set(self.state.outgoing_sessions())
         self.suspect_owner_ids: set[str] | None = None
         self.registry_suspended = False
         self.observed_transcripts: dict[str, tuple[str, str]] = {}
@@ -303,9 +305,11 @@ class Bridge:
         self.delivery_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.session_retry_after: dict[str, float] = {}
         self.session_failures: defaultdict[str, int] = defaultdict(int)
-        self.starling = StarlingClient(config.starling_bin, fast=None if os.environ.get("STARLING_FAST_SEND") == "0" else FastSender(
+        self.receipt_reader = FastSender(
             self.starling_state_root,
-            Path(os.environ.get("KZC_HOOK") or "~/.local/libexec/kzc-hook").expanduser()))
+            Path(os.environ.get("KZC_HOOK") or "~/.local/libexec/kzc-hook").expanduser())
+        self.starling = StarlingClient(config.starling_bin, fast=None if os.environ.get("STARLING_FAST_SEND") == "0"
+                             else self.receipt_reader)
         if self.starling.fast is not None:
             self.starling.fast.claude_projects = config.claude_projects_dir.expanduser()
         self.whisper = GroqWhisper(
@@ -315,6 +319,7 @@ class Bridge:
         self.attachment_tasks: dict[str, asyncio.Task[None]] = {}
         self.attachment_timers: dict[str, asyncio.TimerHandle] = {}
         self.attachment_wakes: dict[str, asyncio.Event] = {}
+        self.control_rechecks: dict[str, float] = {}
         self.attachment_send_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.rich_send_client: Any = None
         self.attachment_summary_task: asyncio.Task[None] | None = None
@@ -326,12 +331,15 @@ class Bridge:
         self.attachment_prune_at = 0.0
         self.activity_prune_at = 0.0
         self.attachment_stopping = False
-        self.voice_task: asyncio.Task[None] | None = None
         self.session_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.watch_task: asyncio.Task[None] | None = None
         self.control_recovery_task: asyncio.Task[None] | None = None
         self.send_recovery_task: asyncio.Task[None] | None = None
         self.last_heartbeat = 0.0
+        self.hook_watcher: asyncio.Task[None] | None = None
+        self.hook_progress = 0.0
+        self.file_drains: dict[str, asyncio.Task[None]] = {}
+        self.pending_acks: dict[tuple[str, int], tuple[int, str | None]] = {}
         self.event_failures: defaultdict[str, int] = defaultdict(int)
         self.event_retry_after: dict[str, float] = {}
         self.active_sessions_cache: list[dict[str, Any]] = []
@@ -356,7 +364,6 @@ class Bridge:
         self.attachment_recovery_seen: dict[str, tuple] = {}
         self.attachment_tui_class: dict[str, str] = {}
         self.held_media_group: str | None = None
-        self.voice_retry_started: dict[int, float] = {}
         self.registry_snapshot: list[dict[str, Any]] | None = None
         self.registry_signature: tuple | None = None
         self.registry_polled_at = 0.0
@@ -457,12 +464,13 @@ class Bridge:
         allowed = set(self.direct_deliveries)
         for delivery_id in list(self.stopped_final_deliveries):
             item = self.state.delivery(delivery_id)
-            if item and self._stopped_final_allowed(item) and item["status"] not in {"sent", "cancelled"}:
+            if item and self._stopped_final_owned(item) and item["status"] not in {"sent", "cancelled"}:
                 allowed.add(delivery_id)
             else:
                 if item and item["status"] not in {"sent", "cancelled"}:
                     self.state.update_delivery(delivery_id, status="cancelled")
                 self.stopped_final_deliveries.pop(delivery_id, None)
+                self.unverified_finals.discard(delivery_id)
         cancelled = self.state.cancel_deliveries(active_ids=set(owners), allowed_delivery_ids=allowed)
         if cancelled:
             logger.info("Cancelled %d outgoing deliveries for inactive/non-owner sessions", cancelled)
@@ -648,7 +656,7 @@ class Bridge:
         return sent
 
     async def _session_send(self, bot, session_id, send, *, chat_id, heading="", text_limit=4096,
-                            general=False, **kwargs):
+                            general=False, journaled=False, **kwargs):
         """Address a fresh message. Edits/deletes already address a chat-wide message ID."""
         async def send_to(**payload):
             sent = await send(chat_id=chat_id, **payload)
@@ -713,6 +721,10 @@ class Bridge:
                     logger.warning("Could not send the session label for an oversized fallback")
 
         sent = await send_to(**kwargs)
+        # The journal stores route and part receipt atomically in delivery_ack.
+        # A separate SQLite write here can turn success into a network retry.
+        if journaled:
+            return sent
         # General-stream fallback replies still need an unambiguous recipient.
         message_id = getattr(sent, "message_id", None)
         if type(message_id) is int:
@@ -1126,9 +1138,10 @@ class Bridge:
                             item["payload"]["source"]["admitted"] = True
                         self.state.update_delivery(item["id"], payload=item["payload"])
                 # Repair the tiny receipt/checkpoint crash window from durable receipts.
-                for delivered in self.state.deliveries(sid, pending_only=False):
-                    if delivered["status"] in {"sent", "cancelled"} and delivered["payload"].get("source"):
-                        self._settle_watermark(sid, delivered["payload"]["source"])
+                floor = self.state.transcript_watermark(sid, *identity)
+                for source in await asyncio.to_thread(
+                        self.state.unsettled_watermark_sources, sid, *identity, floor, now):
+                    self._settle_watermark(sid, source)
                 self._retire_stale_deliveries(sid)
             except OSError:
                 return
@@ -1147,9 +1160,16 @@ class Bridge:
         self._clear_live_coverage(session_id)
 
     def _stopped_final_allowed(self, item: dict) -> bool:
+        return (not self.registry_suspended and item["id"] not in self.unverified_finals
+                and self._stopped_final_owned(item))
+
+    def _stopped_final_owned(self, item: dict) -> bool:
         proof = self.stopped_final_deliveries.get(item["id"])
+        source = item["payload"].get("source") or {}
         return bool(self.registry_available and proof and item["payload"].get("stopped_final") == proof
-                    and proof["session_id"] == item["session_id"]
+                    and proof.get("session_id") == item["session_id"]
+                    and proof.get("transcript") and proof["transcript"] == source.get("transcript_path")
+                    and proof.get("claude_id") and proof["claude_id"] == source.get("claude_session_id")
                     and proof["transcript"] not in self.active_transcript_claims)
 
     @staticmethod
@@ -1216,6 +1236,44 @@ class Bridge:
                      and record.new_offset > cursor_offset
                      and cutoff < record.created_at <= now + 120)
 
+    def _stopped_cutoff(self, sid: str, cursor: dict, now: float) -> float:
+        previous = json.loads(self.state.get_setting(f"last_active_seen:{sid}") or "{}")
+        identity = [str(cursor["transcript_path"]), cursor["claude_session_id"]]
+        last_active = float(previous.get("at", 0)) if previous.get("identity") == identity else 0
+        return max(now - 600, last_active)
+
+    async def _verify_restored_finals(self, sid: str) -> None:
+        # A durable admission survives restart, but a new prompt, another
+        # owner or an expired turn must never revive historical output.
+        pending = {key for key in self.unverified_finals
+                   if self.stopped_final_deliveries[key].get("session_id") == sid}
+        if not pending:
+            return
+        cursor = self.state.cursor(sid) or {}
+        path = Path(cursor.get("transcript_path") or "").resolve()
+        claude_id = cursor.get("claude_session_id")
+        records = ()
+        if claude_id and self._safe_transcript(path) and str(path) not in self.active_transcript_claims:
+            now = time.time()
+            cutoff = self._stopped_cutoff(sid, cursor, now)
+            try:
+                records = await asyncio.to_thread(self._read_stopped_final, path, claude_id,
+                    int(cursor.get("byte_offset", 0)), cutoff, now)
+            except OSError:
+                return
+            if (records is None or not self.registry_available or self.registry_suspended
+                    or cursor != self.state.cursor(sid)):
+                return
+        owned = {(r.record_id, r.start_offset, r.created_at) for r in records}
+        for key in pending & self.unverified_finals:
+            item = self.state.delivery(key)
+            source = item["payload"]["source"]
+            if (source["transcript_path"] != str(path) or source["claude_session_id"] != claude_id
+                    or (source.get("record_id"), source.get("start_offset"), source.get("timestamp")) not in owned):
+                self.state.update_delivery(key, status="cancelled")
+                self.stopped_final_deliveries.pop(key)
+            self.unverified_finals.discard(key)
+
     async def _watch_stopped_pending(self, application: Application) -> None:
         if not self.registry_available or self.registry_suspended:
             return
@@ -1242,9 +1300,7 @@ class Bridge:
                 self._clear_stopped_pending(sid, cursor)
                 continue
             now = time.time()
-            previous = json.loads(self.state.get_setting(f"last_active_seen:{sid}") or "{}")
-            last_active = float(previous.get("at", 0)) if previous.get("identity") == [str(cursor["transcript_path"]), claude_id] else 0
-            cutoff = max(now - 600, last_active)
+            cutoff = self._stopped_cutoff(sid, cursor, now)
             try:
                 async with self.session_locks[sid]:
                     records = await asyncio.to_thread(self._read_stopped_final, path, claude_id,
@@ -1255,14 +1311,15 @@ class Bridge:
                     records = await asyncio.to_thread(self.state.filter_unseen_records, sid, records)
                     proof = {"session_id": sid, "transcript": transcript, "claude_id": claude_id}
                     for record in records:
+                        if self.state.record_seen(sid, record.record_id):
+                            continue
                         source = self._record_source(sid, record, transcript, claude_id)
                         if not self._source_allowed(sid, source) or not self._record_result_allowed(sid, record, source):
                             continue
-                        if record.text and not self._display_owns_record(sid, source):
-                            delivery_id = self._enqueue_text(sid, sid, record.text, "stopped-final:" + record.record_id, source=source)
-                            item = self.state.delivery(delivery_id)
-                            item["payload"]["stopped_final"] = proof
-                            self.state.update_delivery(delivery_id, payload=item["payload"])
+                        if (record.text and not await self._consume_stop_fallback(sid, record, path, claude_id)
+                                and not self._display_owns_record(sid, source)):
+                            delivery_id = self._enqueue_text(sid, sid, record.text,
+                                "stopped-final:" + record.record_id, source=source, stopped_final=proof)
                             self.stopped_final_deliveries[delivery_id] = proof
                         for attachment in record.files:
                             event_id = str(uuid.uuid5(uuid.NAMESPACE_URL,
@@ -1677,6 +1734,9 @@ class Bridge:
         if not enabled.is_file():
             return
         now = time.monotonic()
+        if self.hook_watcher is not None and (
+                self.hook_watcher.done() or now - self.hook_progress > max(60, self.config.poll_seconds * 2)):
+            return
         if force or now - self.last_heartbeat >= 30:
             enabled.touch(mode=0o600, exist_ok=True)
             enabled.chmod(0o600)
@@ -1723,7 +1783,10 @@ class Bridge:
         # FIFO intent. Claiming in guard would lose them if intake is interrupted.
         # Keep dispatch serial: admission and session switches share one order.
         # Slow work belongs to per-session workers, never to this update loop.
-        words = str(getattr(message, "text", None) or "").split(maxsplit=1)
+        raw = str(getattr(message, "text", None) or "")
+        # Telegram commands start at offset zero. Keep indented paths in
+        # the same atomic claim as their queued text in _enqueue_prompt.
+        words = raw.split(maxsplit=1) if raw.startswith("/") else []
         command = words[0].split("@", 1)[0] if words else ""
         callback = getattr(update, "callback_query", None)
         topic = self._incoming_topic(update) if message is not None and not callback else None
@@ -2579,7 +2642,7 @@ class Bridge:
             return None
         successor = str(info["id"])
         first, second = sorted([stopped, successor])
-        async with self.session_locks[first], self.session_locks[second]:
+        async with self.question_input_locks[stopped], self.session_locks[first], self.session_locks[second]:
             self.state.reassign_attachments(stopped, successor, title=str(info.get("title") or successor),
                                             follow=True)
         logger.info("Queue of stopped %s follows its conversation into %s", stopped, successor)
@@ -3618,8 +3681,10 @@ class Bridge:
                     item.get("original_name") or path.name, prefix=prefix,
                 ))
                 self.state.repair_attachment_path(item_id, str(path))
-            self.state.start_attachment_download(item["id"])
-            voice_started = self.voice_retry_started.setdefault(item_id, time.time()) if is_voice else 0.0
+            started = time.time()
+            self.state.start_attachment_download(item_id, now=started)
+            voice_started = item.get("voice_retry_started") or started
+            transcript_path = None
             try:
                 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 if is_voice:
@@ -3628,9 +3693,15 @@ class Bridge:
                 else:
                     await self._save_telegram_file(bot, item["file_id"], path)
                 path.chmod(0o600)
-                if path.stat().st_size > self.config.max_attachment_bytes:
+                if not is_voice and path.stat().st_size > self.config.max_attachment_bytes:
                     path.unlink(missing_ok=True)
                     raise OSError(errno.EFBIG, tr("downloaded_file_over_limit"))
+                # _transcribe_attachment checks the voice-specific limit before
+                # recognition. Keep a large result in the inbox, in FIFO order.
+                if caption and len(caption.encode("utf-8")) > ATTACHMENT_PROMPT_BYTES:
+                    transcript_path = path.with_suffix(".txt")
+                    await asyncio.to_thread(self._save_voice_text, transcript_path, caption)
+                    caption = tr("voice_transcript_file", path=transcript_path)
             except Exception as exc:
                 if not is_voice and not isinstance(exc, (TelegramError, OSError)):
                     raise
@@ -3666,14 +3737,13 @@ class Bridge:
                     # a voice that waited for a recipient still gets its retries.
                     temporary = isinstance(exc, (TemporaryTranscriptionError, asyncio.TimeoutError, TelegramError))
                     final = not temporary or time.time() - voice_started >= VOICE_RETRY_WINDOW
-                if is_voice and final:
-                    self.voice_retry_started.pop(item_id, None)
                 self.state.finish_attachment_download(
                     item["id"], f"{item['label']}: {error}", retry_after=retry_after, permanent=final,
                 )
             else:
-                self.voice_retry_started.pop(item_id, None)
-                self.state.finish_attachment_download(item["id"], caption=caption)
+                self.state.finish_attachment_download(
+                    item_id, caption=caption, transcript_path=str(transcript_path) if transcript_path else None,
+                )
                 completed = self.state.attachment_for_message(item["telegram_message_id"])
                 if (is_voice and caption and completed and not completed["removed"]
                         and self.state.owner_chat() is not None):
@@ -3700,6 +3770,19 @@ class Bridge:
                 SimpleNamespace(bot=bot), session_id=str(item["session_id"]), wake=True,
             )
 
+    @staticmethod
+    def _save_voice_text(path: Path, caption: str) -> None:
+        temporary = path.with_suffix(f".{uuid.uuid4().hex}.part")
+        with temporary.open("x", encoding="utf-8") as output:
+            try:
+                os.fchmod(output.fileno(), 0o600)
+                output.write(caption)
+                output.flush()
+                os.fsync(output.fileno())
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+
     async def _transcribe_attachment(self, bot: Any, item: dict, path: Path) -> str:
         # A short voice keeps its two-minute bound. A long recording is cut into
         # pieces, and every piece and the download carry their own bounds.
@@ -3720,9 +3803,10 @@ class Bridge:
     def _queue_why_button(session_id: str) -> InlineKeyboardButton:
         return InlineKeyboardButton(tr("bridge.queue.why"), callback_data=f"queue-why:{session_id}")
 
-    def _attachment_keyboard(self, session_id: str, *, dead: bool = False) -> InlineKeyboardMarkup:
+    def _attachment_keyboard(self, session_id: str, *, dead: bool = False,
+                             failed_ids: tuple[int, ...] = ()) -> InlineKeyboardMarkup:
         key = (session_id, dead, self.state.work_view_enabled())
-        cached = self.attachment_keyboards.get(key)
+        cached = None if failed_ids else self.attachment_keyboards.get(key)
         if cached is not None and cached[0] > time.time():
             return cached[1]
         buttons = []
@@ -3731,12 +3815,16 @@ class Bridge:
             *([(tr("file_reassign"), "attachment_reassign")] if dead else []),
             (tr("clear_queue"), "attachment_clear"),
         ]:
-            token = self.state.create_action(action, {"session_id": session_id}, ttl=30 * 86400)
+            payload: dict[str, object] = {"session_id": session_id}
+            if action == "attachment_retry":
+                payload["item_ids"] = list(failed_ids)
+            token = self.state.create_action(action, payload, ttl=30 * 86400)
             style = "danger" if action == "attachment_clear" else "primary"
             buttons.append([InlineKeyboardButton(label, callback_data=f"action:{token}",
                                                  **self._button_style(session_id, style))])
         keyboard = InlineKeyboardMarkup([*buttons, [self._queue_why_button(session_id)]])
-        self.attachment_keyboards[key] = (time.time() + 29 * 86400, keyboard)
+        if not failed_ids:
+            self.attachment_keyboards[key] = (time.time() + 29 * 86400, keyboard)
         return keyboard
 
     def _uncertain_attachment_buttons(self, deliveries: list[dict]) -> list[list[InlineKeyboardButton]]:
@@ -3771,18 +3859,19 @@ class Bridge:
                 return
             if time.time() < float(self.state.get_setting("attachment_summary_retry_at") or 0):
                 return
+            dirty = self.state.attachment_batches(dirty_only=True)
+            if not dirty:
+                return
             stopped_notice_times = json.loads(self.state.get_setting("attachment_stopped_notice_times") or "[]")
             sent_stopped_notice = False
             card_batches: dict[str, int] = {}
             queue_heads: dict[str, dict] = {}
-            for queued in self.state.attachment_items():
-                if queued["removed"]:
-                    continue
+            for queued in self.state.attachment_summary_items():
                 if queued["status"] in {"pending", "blocked", "inserting", "uncertain"}:
                     queue_heads.setdefault(queued["session_id"], queued)
                 if queued["status"] in {"uncertain", "failed"} and queued["delivery_id"]:
                     card_batches.setdefault(queued["delivery_id"], queued["batch_id"])
-            for batch in self.state.attachment_batches(dirty_only=True):
+            for batch in dirty:
                 if batch["next_summary_at"] > time.time():
                     continue
                 if batch_id is not None and batch["id"] != batch_id:
@@ -3847,12 +3936,19 @@ class Bridge:
                         original = list(dict.fromkeys(str(delivery["uncertain_title"] or batch["title"]) for delivery in uncertain))
                         text = tr("verify_paste", message=text, sessions=", ".join(
                             tr("paste_session_title", title=title) for title in original))
+                    elif item["status"] == "failed":
+                        # Two files can fail with identical text. Include the
+                        # retry target in the stored keyboard identity as well.
+                        uncertain_ids = f"failed:{item['id']}"
                     if text == batch["summary_text"] and uncertain_ids == batch["summary_uncertain_ids"] and message_id is not None:
                         self.state.save_attachment_summary(batch["id"], message_id, text,
                             revision=batch["summary_revision"], uncertain_ids=uncertain_ids)
                         continue
                     eligible = reply_message is not None or await self._eligible_session(str(batch["session_id"]))
-                    keyboard = self._attachment_keyboard(str(batch["session_id"]), dead=not eligible or bool(item["question_route"]))
+                    keyboard = self._attachment_keyboard(
+                        str(batch["session_id"]), dead=not eligible or bool(item["question_route"]),
+                        failed_ids=(item["id"],) if item["status"] == "failed" else (),
+                    )
                     if uncertain:
                         keyboard = InlineKeyboardMarkup([
                             *self._uncertain_attachment_buttons(uncertain),
@@ -4014,9 +4110,12 @@ class Bridge:
             return
         current = time.time() if now is None else now
         resolved = self.state.resolve_attachment_replies()
-        targets = ([session_id] if session_id is not None else self.state.pending_attachment_sessions())
+        targets = ([session_id] if session_id is not None else [
+            *self.state.pending_attachment_sessions(), *self.state.queued_attachment_sessions()])
         targets = list(dict.fromkeys([*targets, *resolved]))
         for target in targets:
+            await self._adopt_late_acknowledgments(application.bot, target)
+            await self._settle_repeatable_controls(application.bot, target)
             if not await self._eligible_session(target):
                 if self.registry_suspended or not self.registry_available:
                     # A shrinking registry is held for one poll (a resume
@@ -4033,7 +4132,6 @@ class Bridge:
             if session_id is not None and session_id != target:
                 continue
             await self._deliver_question_inputs(application.bot, target)
-            await self._adopt_late_acknowledgments(application.bot, target)
             intents = self.state.pending_attachment_downloads(target, now=current, force=force)
             if intents:
                 self.attachment_idle_passes.pop(target, None)  # a due download is work too
@@ -4118,13 +4216,16 @@ class Bridge:
             return f"{reason}\n{screen[:3200]}"
         return error
 
-    async def _adopt_late_acknowledgments(self, bot: Any, session_id: str) -> None:
-        """Settle an uncertain send whose hook row arrived after the window."""
-        fast = getattr(self.starling, "fast", None)
-        if fast is None or not hasattr(fast, "adopt_late"):
-            return
+    async def _adopt_late_acknowledgments(self, bot: Any, session_id: str, *, target: str = "") -> bool:
+        """Settle late receipts. A failed check withholds permission to resend."""
+        fast = getattr(self.starling, "fast", None) or self.receipt_reader
+        if not hasattr(fast, "adopt_late"):
+            return False
+        checked = True
         settled = False
         for delivery in self.state.uncertain_session_deliveries(session_id):
+            if target and delivery["id"] != target:
+                continue
             # The hook row lives in the journal of the session that received
             # the paste, also after the queue followed a resume elsewhere.
             pasted_into = str(delivery.get("sent_session_id") or session_id)
@@ -4132,20 +4233,68 @@ class Bridge:
             try:
                 seq = await asyncio.to_thread(fast.adopt_late, pasted_into, delivery["id"],
                                               str(delivery.get("prompt") or ""), since)
+            except Unproven:
+                if not str(delivery.get("last_error") or "").startswith(QUEUED_REASON):
+                    self.state.set_uncertain_reason(delivery["id"], QUEUED_REASON)
+                    settled = True
+                continue
             except Exception:
+                checked = False
                 logger.warning("Late acknowledgment check failed", exc_info=True)
-                return
+                continue
             if seq is not None and self.state.resolve_uncertain_attachment(delivery["id"], "delivered"):
                 logger.info("Uncertain send to %s confirmed late by hook row %s", session_id, seq)
                 settled = True
             elif (seq is None and str(delivery.get("last_error") or "").startswith(QUEUED_REASON)
                     and time.time() > since + LATE_ACK_SECONDS):
                 # Queued, but the hook never came: now it needs the owner's check.
-                self.state.expire_queued_delivery(delivery["id"], tr('bridge.queue.no_ack'))
+                self.state.set_uncertain_reason(delivery["id"], tr('bridge.queue.no_ack'))
                 settled = True
         if settled and bot is not None:
             await self._sync_delivery_signals(bot)
             await self._update_attachment_summaries(bot)
+        return checked
+
+    async def _settle_repeatable_controls(self, bot: Any, session_id: str) -> bool:
+        """Let the queue pass a /model or /effort whose proof never came.
+
+        23.12: Claude ran /model 2.5 minutes after Enter. The one check made
+        after 15 seconds saw no composer, and the unknown outcome then held
+        three hours of messages. Repeat that check until the composer is free:
+        by then the command has run or is gone, and running it again would
+        change nothing. Texts and other commands still wait for the owner.
+        """
+        settled = False
+        for delivery in self.state.uncertain_session_deliveries(session_id):
+            try:
+                kind = json.loads(delivery.get("prompt") or "").get("kind")
+            except (ValueError, AttributeError):
+                continue  # a text or file prompt, not a control command
+            if kind not in {"model", "effort"}:
+                continue
+            now = time.monotonic()
+            if now < self.control_rechecks.get(delivery["id"], 0.0):
+                continue
+            self.control_rechecks[delivery["id"]] = now + CONTROL_RECHECK_SECONDS
+            if not await self._control_left_composer_ready(session_id):
+                continue
+            if not self.state.resolve_uncertain_attachment(delivery["id"], "delivered"):
+                continue
+            self.control_rechecks.pop(delivery["id"], None)
+            settled = True
+            logger.warning("Control /%s in %s never confirmed; composer is free, queue resumed", kind, session_id)
+            chat_id = self.state.owner_chat()
+            if bot is None or chat_id is None:
+                continue
+            try:
+                await self._session_send(bot, session_id, bot.send_message, chat_id=chat_id, text=tr(
+                    'bridge.control.unconfirmed_notice', control_kind=kind, detail=tr('bridge.control.no_answer_in_time')))
+            except TelegramError:
+                logger.warning("Control notice failed for delivery %s", delivery["id"], exc_info=True)
+        if settled and bot is not None:
+            await self._sync_delivery_signals(bot)
+            await self._update_attachment_summaries(bot)
+        return settled
 
     def _settle_compacted_controls(self, session_id: str, compacted_at: float) -> bool:
         """Mark /compact sends left unknown before this compaction as delivered."""
@@ -4307,6 +4456,17 @@ class Bridge:
         if attempted:
             self.attachment_idle_passes.pop(session_id, None)
         return attempted
+
+    def _wake_composer(self, application: Any, session_id: str) -> None:
+        # Restoring focus can unblock a paste. It says nothing about other
+        # failures, download backoff or any message further down the queue.
+        head = self.state.attachment_queue_head(session_id)
+        if head and str(head["last_error"] or "").startswith((
+            tr("claude_blocked_input"), tr("bridge.control.tui_busy"), tr("transport.paste_chip"),
+        )):
+            self._wake_attachment_retry(application, session_id, head)
+        else:
+            self._schedule_attachment_queue(application, session_id=session_id, wake=True)
 
     def _wake_attachment_retry(self, application: Any, session_id: str, head: dict | None) -> None:
         if head and self.state.release_attachment_retry(session_id, head["id"]):
@@ -4609,7 +4769,8 @@ class Bridge:
                 for delivery in self.state.uncertain_attachment_deliveries(batch["id"])
             ])
             buttons.extend(list(row) for row in self._attachment_keyboard(
-                session_id, dead=(any(item["inbox_only"] or item["question_route"] for item in waiting)
+                session_id, failed_ids=tuple(item["id"] for item in waiting if item["status"] == "failed"),
+                dead=(any(item["inbox_only"] or item["question_route"] for item in waiting)
                                   or tr('bridge.session.stopped_detail') in error.lower() or not await self._eligible_session(session_id)),
             ).inline_keyboard)
             for page in split_text(text):
@@ -4643,16 +4804,24 @@ class Bridge:
                 await self._reply_ephemeral(update, tr("bridge.queue.diagnostic.probe_started"), session_id=session_id)
                 return True
         if action == "attachment_resolve":
+            # Cards survive /resume. The queue owns the current recipient,
+            # while sent_session_id still identifies the original journal.
+            delivery_id = str(payload.get("delivery_id") or "")
+            session_id = self.state.attachment_recipient(delivery_id)
+            if (session_id and payload.get("choice") == "resend"
+                    and not await self._adopt_late_acknowledgments(update.get_bot(), session_id, target=delivery_id)):
+                await self._reply_ephemeral(update, tr("bridge.queue.no_ack"), session_id=session_id)
+                return False
             # No await between the database claim and its resolution. Stale
             # tokens from any version of the card cannot resolve it twice.
             target = self.state.resolve_uncertain_attachment(
-                str(payload.get("delivery_id") or ""), str(payload.get("choice") or ""),
+                delivery_id, str(payload.get("choice") or ""),
             )
             if target is None:
                 await self._reply_ephemeral(update, tr('bridge.queue.handled'), session_id=session_id)
                 return True
             bot = update.get_bot()
-            self._schedule_attachment_queue(SimpleNamespace(bot=bot), session_id=target)
+            self._schedule_attachment_queue(SimpleNamespace(bot=bot), session_id=target, wake=True)
             await self._sync_delivery_signals(bot)
             await self._update_attachment_summaries(bot)
             await self._reply_ephemeral(update, tr('bridge.queue.decision_saved'), session_id=session_id)
@@ -4762,8 +4931,13 @@ class Bridge:
                     )
                 )
             session_id = target
-        self.state.retry_attachments(session_id)
-        self._schedule_attachment_queue(SimpleNamespace(bot=bot), session_id=session_id, force=True)
+        if action == "attachment_retry":
+            # Only pre-snapshot cards apply to all current failures.
+            ids = tuple(payload["item_ids"]) if "item_ids" in payload else None
+            self.state.retry_attachments(session_id, failed_ids=ids)
+            self._schedule_attachment_queue(SimpleNamespace(bot=bot), session_id=session_id, force=True)
+        else:
+            self._wake_composer(SimpleNamespace(bot=bot), session_id)
         return True
 
     def _session_inbox(self, session_id: str) -> Path:
@@ -5213,11 +5387,9 @@ class Bridge:
                 await self._session_reply(update, action_session, tr('bridge.control.cursor_failed', exc=exc))
                 return
             self.state.set_setting(f"tui_alert:{session_id}", "")
-            self.state.retry_attachments(session_id)
             get_bot = getattr(update, "get_bot", None)
             if callable(get_bot):
-                self._schedule_attachment_queue(SimpleNamespace(bot=get_bot()), session_id=session_id,
-                                                force=True, wake=True)
+                self._wake_composer(SimpleNamespace(bot=get_bot()), session_id)
             await self._session_reply(update, action_session, tr('bridge.control.cursor_restored'))
             return
         if action == "model_switch_choice":
@@ -8210,54 +8382,6 @@ class Bridge:
                 if not self._settle_question_input(item, route):
                     break
 
-    @staticmethod
-    def _voice_done(task: asyncio.Task[None]) -> None:
-        if not task.cancelled() and task.exception() is not None:
-            logger.error("Voice task failed", exc_info=task.exception())
-
-    async def _process_voice(
-        self, update: Update, bot: Any, voice: Any, route: dict[str, Any]
-    ) -> None:
-        message = update.effective_message
-        session_id = str(route.get("session_id") or (route.get("payload") or {}).get("session_id") or "")
-        path = self.config.inbox_dir / f"voice-{uuid.uuid4().hex}.ogg"
-
-        async def transcribe() -> str:
-            if self.whisper is None:
-                raise TranscriptionError(tr("voice.stt_unavailable"))
-            if session_id and self.topics.enabled:
-                await self._session_send(bot, session_id, bot.send_chat_action,
-                                         chat_id=update.effective_chat.id, action="typing")
-            else:
-                await message.chat.send_action("typing")
-            await self._save_telegram_file(bot, voice.file_id, path)
-            if path.stat().st_size > self.config.max_voice_bytes:
-                raise TranscriptionError(tr("voice.too_large"))
-            return await self.whisper.transcribe(path)
-
-        try:
-            transcript = await asyncio.wait_for(transcribe(), VOICE_PROCESSING_TIMEOUT)
-            preview = transcript[:1200] + ("…" if len(transcript) > 1200 else "")
-            await self._session_reply(update, session_id, tr("voice.preview", preview=preview))
-            await self._handle_user_text(update, transcript, route=route)
-        except asyncio.TimeoutError:
-            await self._session_reply(update, session_id, tr("voice.timeout"))
-        except TranscriptionError as exc:
-            await self._session_reply(update, session_id, str(exc))
-        except Exception:
-            logger.exception("Voice processing failed")
-            await self._session_reply(update, session_id, tr("voice.processing_error"))
-        finally:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                logger.warning("Unable to remove temporary voice file", exc_info=True)
-
-    async def _stop_voice_task(self) -> None:
-        if self.voice_task is not None:
-            self.voice_task.cancel()
-            await asyncio.gather(self.voice_task, return_exceptions=True)
-
     def _incoming_topic(self, update: Update) -> dict | None:
         thread_id = getattr(getattr(update, "effective_message", None), "message_thread_id", None)
         chat = getattr(update, "effective_chat", None)
@@ -8459,11 +8583,13 @@ class Bridge:
         for chunk in split_text(text):
             await self._reply_session(update, session_id, chunk)
 
-    def _enqueue_text(self, session_id: str, title: str, text: str, source_key: str, *, source: dict | None = None) -> str:
+    def _enqueue_text(self, session_id: str, title: str, text: str, source_key: str, *,
+                      source: dict | None = None, stopped_final: dict | None = None) -> str:
         body = text if self.state.active_session() == session_id else tr("session_reply", title=title, text=text)
         return self._enqueue_delivery(
             session_id, source_key,
-            {"heading": redact(tr("session_reply", title=title, text="")) if body != text else "",
+            {**({"stopped_final": stopped_final} if stopped_final else {}),
+             "heading": redact(tr("session_reply", title=title, text="")) if body != text else "",
              "parts": [{"kind": "rich", "text": chunk, "status": "pending"}
                        for chunk in split_rich_text(redact(body))]}, source=source,
         )
@@ -8544,6 +8670,8 @@ class Bridge:
         item = self.state.delivery(delivery_id)
         if item is None or item["status"] in {"sent", "cancelled"}:
             return True
+        if not explicit and self.registry_suspended:
+            return False
         source = item["payload"].get("source")
         if not explicit and source is None and self._source(item["session_id"])["transcript_path"]:
             self.state.update_delivery(delivery_id, status="cancelled")
@@ -8573,7 +8701,7 @@ class Bridge:
             if latest is None or latest["status"] == "cancelled":
                 retired = True
                 return False
-            if self.muted():
+            if self.muted() or self.registry_suspended:
                 return False
             if source is not None and not self._source_allowed(session_id, source):
                 self.state.update_delivery(delivery_id, status="cancelled")
@@ -8604,11 +8732,19 @@ class Bridge:
             latest = self.state.delivery(delivery_id)
             if latest is None or latest["status"] == "cancelled":
                 return True
+            if not explicit and self.registry_suspended:
+                return False
             if source is not None and not self._source_allowed(item["session_id"], source):
                 self.state.update_delivery(delivery_id, status="cancelled")
                 return True
             part = parts[index]
             if part["status"] == "sent":
+                index += 1
+                continue
+            if (delivery_id, index) in self.pending_acks:
+                await self._commit_part_receipt(delivery_id, index, chat_id, part["kind"])
+                payload = self.state.delivery(delivery_id)["payload"]
+                parts = payload["parts"]
                 index += 1
                 continue
             if part["status"] in {"unknown", "sending"}:
@@ -8633,7 +8769,7 @@ class Bridge:
             self.state.update_delivery(delivery_id, payload=payload)
             try:
                 if kind == "rich":
-                    result = await self._session_send(bot, session_id, send_rich, chat_id=chat_id, text_limit=30_000,
+                    result = await self._session_send(bot, session_id, send_rich, chat_id=chat_id, journaled=True, text_limit=30_000,
                                                       heading=payload.get("heading", "") if index == 0 else "", text=part["text"])
                     message_id = result.get("message_id") if isinstance(result, dict) else None
                     if message_id is None:
@@ -8641,13 +8777,9 @@ class Bridge:
                     message_id = MessageLedger._positive_id(message_id)
                     if message_id is None:
                         raise NetworkError("sendRichMessage returned an invalid receipt")
-                    # Cloud rich sends bypass PTB's result boundary. Record the
-                    # receipt after validation; the PTB branch is idempotent.
-                    await self.message_ledger.run(self.message_ledger.observe_result,
-                        "sendRichMessage", {"chat_id": chat_id}, {"message_id": message_id})
                 elif kind == "display_document":
                     sent = await self._session_send(bot, session_id, bot.send_document, chat_id=chat_id,
-                                                   heading=payload.get("heading", "") if index == 0 else "", document=part["text"].encode(),
+                                                   journaled=True, heading=payload.get("heading", "") if index == 0 else "", document=part["text"].encode(),
                                                    filename="Claude.txt", caption=part["caption"])
                     message_id = sent.message_id
                 elif kind == "file":
@@ -8657,10 +8789,10 @@ class Bridge:
                             or staged.stat().st_size > self.config.max_attachment_bytes):
                         raise OSError(errno.EINVAL, "queued Claude file is unavailable or exceeds attachment limit")
                     sent = await self._send_file(bot, chat_id, Path(part["path"]),
-                                                filename=part["filename"], caption=part["caption"], session_id=session_id)
+                                                filename=part["filename"], caption=part["caption"], session_id=session_id, journaled=True)
                     message_id = sent.message_id
                 else:
-                    sent = await self._session_send(bot, session_id, bot.send_message, chat_id=chat_id,
+                    sent = await self._session_send(bot, session_id, bot.send_message, chat_id=chat_id, journaled=True,
                                                     heading=payload.get("heading", "") if index == 0 else "", text=part["text"])
                     message_id = sent.message_id
             except (_CloudRichUnavailable, BadRequest, InvalidToken) as exc:
@@ -8710,8 +8842,8 @@ class Bridge:
             # Later work-card edits must preserve the body Telegram actually
             # displayed, including whether the session heading was needed.
             displayed = getattr(sent, "text", None) if kind == "plain" and self.topics.enabled else None
-            self.state.delivery_ack(delivery_id, index, int(message_id),
-                                    displayed_text=displayed if isinstance(displayed, str) else None)
+            self.pending_acks[delivery_id, index] = (int(message_id), displayed if isinstance(displayed, str) else None)
+            await self._commit_part_receipt(delivery_id, index, chat_id, kind)
             payload = self.state.delivery(delivery_id)["payload"]
             parts = payload["parts"]
             index += 1
@@ -8722,10 +8854,38 @@ class Bridge:
             Path(parts[0]["path"]).unlink(missing_ok=True)
         return True
 
+    async def _commit_part_receipt(self, delivery_id: str, index: int, chat_id: int, kind: str) -> None:
+        # Leave "sending" durable until SQLite commits. A restart without
+        # this in-memory receipt still recovers as unknown, never pending.
+        message_id, displayed = self.pending_acks[delivery_id, index]
+        self.state.delivery_ack(delivery_id, index, message_id, displayed_text=displayed)
+        del self.pending_acks[delivery_id, index]
+        if kind == "rich":
+            # Cloud rich sends bypass PTB's result boundary. A secondary
+            # ledger failure must never reset the journaled part.
+            await self.message_ledger.run(self.message_ledger.observe_result,
+                "sendRichMessage", {"chat_id": chat_id}, {"message_id": message_id})
+
+    async def _drain_file_queue(self, application: Application, session_id: str) -> None:
+        try:
+            await self._drain_deliveries(application, session_id)
+        except Exception:
+            self.session_failures[session_id] += 1
+            delay = min(300, 2 ** min(self.session_failures[session_id], 8))
+            self.session_retry_after[session_id] = time.monotonic() + delay
+            logger.exception("File delivery failed for %s; retry in %ss", session_id, delay)
+        finally:
+            self.file_drains.pop(session_id, None)
+
     async def _drain_deliveries(self, application: Application, session_id: str) -> None:
+        worker = self.file_drains.get(session_id)
+        if worker is not None and worker is not asyncio.current_task():
+            return
         chat_id = self.state.owner_chat()
         if chat_id is None:
             return
+        if self.unverified_finals and self.registry_available and not self.registry_suspended:
+            await self._verify_restored_finals(session_id)
         if not await self._eligible_session(session_id) and not any(
                 self._stopped_final_allowed(item) for item in self.state.deliveries(session_id)):
             return
@@ -8736,9 +8896,21 @@ class Bridge:
         if mode == "try" and lock.locked():
             return
         async with lock:
+            # Eligibility checks and lock contention can both yield. Another
+            # drain may have transferred this session to a worker meanwhile.
+            if self.file_drains.get(session_id) is not worker:
+                return
             for item in self.state.deliveries(session_id):
                 if item["id"] in self.direct_deliveries:
                     continue
+                # During watch, hand the whole remainder to one worker. All
+                # entry points share this check and the same delivery lock.
+                if (self.hook_watcher is not None and worker is None and any(
+                        part.get("kind") in {"file", "display_document"} and part.get("status") == "pending"
+                        for part in item["payload"].get("parts", []))):
+                    self.file_drains[session_id] = asyncio.create_task(
+                        self._drain_file_queue(application, session_id))
+                    return
                 if not await self._deliver_item(application.bot, chat_id, item["id"], mode=mode):
                     # An uncertain send waits for the owner's card; it must not
                     # hold back the answers queued after it.
@@ -8792,20 +8964,21 @@ class Bridge:
                     or time.monotonic() - getattr(self, "watcher_transcripts_at", 0) >= 30
                     or bool(self.session_retry_after)
                     or any(row.get("pending") for row in self.state.cursors().values())
-                    or bool(self.state.deliveries()))
+                    or self.state.has_outgoing_work())
         if name == "_process_display_stops":
             return any((self.config.data_dir / "activity").glob("*.stop.json"))
         if name == "_process_events":
             return any(self.config.events_dir.glob("*.json"))
         if name == "_process_outbox":
             return (any((self.config.outbox_dir / "pending").glob("*.json"))
-                    or bool(self.state.deliveries()))
+                    or self.state.has_outgoing_work())
         if name == "_sync_delivery_signals":
             return self.state.delivery_signals_due()
         if name in {"_retry_question_cards", "_ensure_question_popups"}:
             return bool(self.state.pending_questions())
         if name == "schedule_attachment_queue":
             return (bool(self.state.pending_attachment_sessions())
+                    or bool(self.state.queued_attachment_sessions())
                     or bool(self.state.attachment_batches(dirty_only=True))
                     or time.time() >= self.attachment_prune_at)
         if name == "_watch_context_thresholds":
@@ -8824,14 +8997,27 @@ class Bridge:
 
     async def watch(self, application: Application) -> None:
         # These cards unblock Claude and can arrive during a long pacing wait.
-        interactive = asyncio.create_task(self._watch_interactive_events(application))
+        self.hook_progress = time.monotonic()
+        self.hook_watcher = asyncio.create_task(self._watch_interactive_events(application))
+        heartbeat = asyncio.create_task(self._watch_heartbeat())
         drafts = asyncio.create_task(self._watch_drafts(application))
         try:
             await self._watch_sessions(application)
         finally:
-            interactive.cancel()
-            drafts.cancel()
-            await asyncio.gather(interactive, drafts, return_exceptions=True)
+            tasks = [self.hook_watcher, heartbeat, drafts, *self.file_drains.values()]
+            self.hook_watcher = None
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self.file_drains.clear()
+
+    async def _watch_heartbeat(self) -> None:
+        while True:
+            try:
+                self.refresh_heartbeat()
+            except OSError:
+                logger.exception("Hook heartbeat update failed")
+            await asyncio.sleep(15)
 
     async def _watch_interactive_events(self, application: Application) -> None:
         while True:
@@ -8840,6 +9026,7 @@ class Bridge:
                     await self._process_events(application, interactive_only=True)
                     if self.live_owners is not None:
                         await self._retry_question_cards(application)
+                self.hook_progress = time.monotonic()
             except Exception:
                 logger.exception("Interactive hook watcher iteration failed")
             await asyncio.sleep(self.config.poll_seconds)
@@ -8847,7 +9034,6 @@ class Bridge:
     async def _watch_sessions(self, application: Application) -> None:
         while True:
             try:
-                self.refresh_heartbeat()
                 await self.topics.refresh(application.bot)
                 if time.monotonic() >= self.activity_prune_at:
                     self.activity_prune_at = time.monotonic() + 60
@@ -9093,6 +9279,7 @@ class Bridge:
         filename: str,
         caption: str,
         session_id: str = "",
+        journaled: bool = False,
     ) -> Any:
         media_type, _ = mimetypes.guess_type(filename)
         # 08.12: a local Bot API server answers only after it has uploaded the
@@ -9102,7 +9289,7 @@ class Bridge:
         if media_type and media_type.startswith("image/"):
             try:
                 return await self._session_send(bot, session_id, bot.send_photo,
-                    chat_id=chat_id, photo=path, caption=caption[:1024],
+                    chat_id=chat_id, photo=path, caption=caption[:1024], journaled=journaled,
                     read_timeout=wait, write_timeout=wait,
                 )
             except BadRequest:
@@ -9111,7 +9298,7 @@ class Bridge:
                 pass
         return await self._session_send(bot, session_id, bot.send_document,
             chat_id=chat_id,
-            document=path,
+            document=path, journaled=journaled,
             filename=filename,
             caption=caption[:1024],
             read_timeout=wait, write_timeout=wait,
@@ -9193,8 +9380,7 @@ class Bridge:
         for info in sessions:
             await self._baseline_session(info)
         self._ingest_outbox()
-        targets = dict.fromkeys(item["session_id"] for item in self.state.deliveries())
-        for session_id in targets:
+        for session_id in self.state.outgoing_sessions():
             if self.session_retry_after.get(session_id, 0) > time.monotonic():
                 continue
             try:
@@ -9699,51 +9885,7 @@ class Bridge:
                             self._clear_live_coverage(session_id)
                             self.state.set_setting("stop_pending:" + session_id, "")
                         return True
-                matching_final = not answer
-                matching_rows: list[set[str]] = []
                 if safe_transcript:
-                    if answer:
-                        # Incremental parsing already retained the final row's
-                        # text identity and prompt. A huge completed row may be
-                        # outside the hook tail; durable output still proves it.
-                        answer_hash = hashlib.sha256(answer.encode()).hexdigest()
-                        normalized_answer = text_digest(answer)
-                        durable_rows: dict[int, set[str]] = defaultdict(set)
-                        for delivered in self.state.deliveries(session_id, pending_only=False):
-                            source = delivered["payload"].get("source") or {}
-                            record_id = str(source.get("record_id") or "")
-                            record_uuid = str(event.get("_last_assistant_uuid") or "")
-                            if ((source.get("row_text_hash") == answer_hash
-                                    or source.get("reply_digest") == normalized_answer)
-                                    and source.get("prompt_end") == prompt_end
-                                    and source.get("transcript_path") == str(Path(transcript).resolve())
-                                    and source.get("claude_session_id") == claude_session_id
-                                    and int(source.get("start_offset", -1)) >= old_offset
-                                    and record_id and (not record_uuid
-                                        or record_id.startswith("uuid:" + record_uuid + ":text:"))):
-                                durable_rows[int(source["start_offset"])].add(record_id)
-                        matching_rows.extend(durable_rows.values())
-                        stop_start = max(old_offset, await asyncio.to_thread(bounded_tail_start, Path(transcript)))
-                        parsed = await asyncio.to_thread(read_assistant_records, Path(transcript), stop_start, {},
-                                                         pending_tools={}, prompt_end=prompt_end)
-                        texts_by_row: dict[int, list[AssistantRecord]] = defaultdict(list)
-                        for record in (*parsed.records, *parsed.deferred_records):
-                            if not record.text or record.start_offset < (prompt_end or 0):
-                                continue
-                            if record.claude_session_id and record.claude_session_id != claude_session_id:
-                                continue
-                            # Identical text in the next turn cannot acknowledge
-                            # this Stop. Match the prompt captured at admission.
-                            row_prompt = record.prompt_end
-                            if row_prompt != prompt_end:
-                                continue
-                            record_uuid = str(event.get("_last_assistant_uuid") or "")
-                            if record_uuid and not record.record_id.startswith("uuid:" + record_uuid + ":text:"):
-                                continue
-                            texts_by_row[record.start_offset].append(record)
-                        matching_rows.extend({record.record_id for record in parts}
-                            for parts in texts_by_row.values()
-                            if text_digest("\n\n".join(record.text for record in parts)) == normalized_answer)
                     await self._flush_live(
                         application,
                         session_id=session_id,
@@ -9755,35 +9897,34 @@ class Bridge:
                     if self.state.has_blocking_deliveries(session_id):
                         return False
                     cursor = self.state.cursor(session_id)
-                    if answer:
-                        # A baseline can mark a matching row seen without ever
-                        # delivering it (including after UUID rotation). Only a
-                        # settled queue item acknowledges the accepted Stop.
-                        settled = {item["source_key"][7:] for item in self.state.deliveries(session_id, pending_only=False)
-                            if item["status"] in {"sent", "cancelled"} and item["source_key"].startswith("record:")}
-                        matching_final = any(identities <= settled for identities in matching_rows)
-                    if (
-                        same_turn
-                        and cursor is not None
-                        and cursor.get("pending")
-                        and matching_final
-                        and (answer or self._live_covered_pending(
-                            session_id, claude_session_id, old_offset
-                        ))
-                    ):
-                        self.state.save_cursor(
-                            session_id,
-                            claude_session_id=claude_session_id or None,
-                            transcript_path=transcript,
-                            byte_offset=Path(transcript).stat().st_size,
-                            last_status="idle",
-                            pending=False,
-                        )
-                        self._clear_live_coverage(session_id)
-                        self.state.set_setting("stop_pending:" + session_id, "")
-                        return True
-                    if admission and matching_final and answer:
-                        return True
+                record_uuid = str(event.get("_last_assistant_uuid") or "")
+                matching_final, body = (await self._stop_reply_coverage(
+                    session_id, event_source, prompt_end, old_offset, record_uuid, answer,
+                    Path(transcript) if safe_transcript else None,
+                ) if answer else (True, ""))
+                if (
+                    same_turn
+                    and cursor is not None
+                    and cursor.get("pending")
+                    and matching_final
+                    and (answer or safe_transcript and self._live_covered_pending(
+                        session_id, claude_session_id, old_offset
+                    ))
+                ):
+                    self.state.save_cursor(
+                        session_id,
+                        claude_session_id=claude_session_id or None,
+                        transcript_path=transcript,
+                        byte_offset=(Path(transcript).stat().st_size if safe_transcript
+                                     else int(cursor.get("byte_offset", 0))),
+                        last_status="idle",
+                        pending=False,
+                    )
+                    self._clear_live_coverage(session_id)
+                    self.state.set_setting("stop_pending:" + session_id, "")
+                    return True
+                if admission and matching_final and answer:
+                    return True
                 if admission is None and (cursor is None or not cursor.get("pending")):
                     return True
                 answer = str(event.get("last_assistant_message") or "").strip()
@@ -9810,15 +9951,15 @@ class Bridge:
                     fallback = {"event_id": event_id, "transcript_path": event_source["transcript_path"],
                         "claude_session_id": claude_session_id, "text": answer,
                         "start_offset": old_offset, "prompt_end": prompt_end,
-                        "record_uuid": str(event.get("_last_assistant_uuid") or "")}
+                        "record_uuid": record_uuid}
                     fallbacks = json.loads(self.state.get_setting("stop_fallbacks:" + session_id) or "[]")
                     if not any(item["event_id"] == event_id for item in fallbacks):
                         fallbacks.append(fallback)
                     self.state.set_setting("stop_fallbacks:" + session_id, json.dumps(fallbacks[-128:]))
-                    fallback_source = dict(event_source, origin="stop", reply_digest=text_digest(answer),
-                                           reply_normalized=normalize_reply(redact(answer)),
+                    fallback_source = dict(event_source, origin="stop", reply_digest=text_digest(body),
+                                           reply_normalized=normalize_reply(redact(body)),
                                            prompt_end=prompt_end, turn_id=str(event.get("turn_id") or ""))
-                    self._enqueue_text(session_id, title, answer, "hook:" + event_id, source=fallback_source)
+                    self._enqueue_text(session_id, title, body, "hook:" + event_id, source=fallback_source)
                 elif safe_transcript:
                     # The incremental scanner owns the still-unflushed final;
                     # rereading this turn cannot make an empty Stop authoritative.
@@ -10098,8 +10239,7 @@ class Bridge:
         logger.info("Returned the focus to the composer in %s (terminal idle %s s)", session_id,
                     "none attached" if idle is None else int(idle))
         self.state.set_setting(f"tui_alert:{session_id}", "")  # a later stall gets a card again
-        self.state.retry_attachments(session_id)
-        self._schedule_attachment_queue(application, session_id=session_id, force=True, wake=True)
+        self._wake_composer(application, session_id)
         return False
 
     @classmethod
@@ -10330,9 +10470,12 @@ class Bridge:
     @staticmethod
     def _waiting_token(inspected: dict[str, Any], tui: dict[str, Any]) -> str:
         if tui.get("options"):
-            return f'waiting:{tui.get("fingerprint") or ""}'
-        reason = re.sub(r"\d+", "", str(tui.get("waitingFor") or ""))
-        screen = re.sub(r"\d+", "", str(inspected.get("waitingScreen") or ""))
+            # Older starling versions omit numeric targets from the display hash.
+            fingerprint = tui.get("fingerprint") or ""
+            choice = tui.get("choiceFingerprint") or fingerprint
+            return f"waiting:{fingerprint}" if choice == fingerprint else f"waiting:{fingerprint}:{choice}"
+        reason = str(tui.get("waitingFor") or "")
+        screen = str(inspected.get("waitingScreen") or "")
         screen_hash = inspected.get("waitingScreenHash") or hashlib.sha256(screen.encode()).hexdigest()
         return f"waiting:{reason}:{screen_hash}"
 
@@ -10433,11 +10576,9 @@ class Bridge:
         else:
             result = await self._apply_waiting_control(session_id, payload, n)
             if result == 0:
-                self.state.retry_attachments(session_id)
                 get_bot = getattr(update, "get_bot", None)
                 if callable(get_bot):
-                    self._schedule_attachment_queue(SimpleNamespace(bot=get_bot()), session_id=session_id,
-                                                    force=True, wake=True)
+                    self._wake_composer(SimpleNamespace(bot=get_bot()), session_id)
                 chosen = True
                 text = tr("tui.waiting.applied", label=label)
                 keyboard = None
@@ -10470,10 +10611,8 @@ class Bridge:
                     session_id, "waiting-key", str(choice), registry_epoch=epoch,
                     waiting_token=str(payload.get("waiting_token") or ""),
                 )
-            if result == 0 and fingerprint:
+            if (result == 0 and fingerprint) or result == 65:
                 self._clear_waiting_dialog(session_id)
-            elif result == 65:
-                self._invalidate_waiting_card(session_id)
             if result in {0, 65}:
                 self.tui_gate_requested.add(session_id)
             return result
@@ -10832,8 +10971,9 @@ class Bridge:
                                               registry_live=bool(claude.get("status")),
                                               cursor=cursor)
                 await self._drain_deliveries(application, session_id)
-                self.session_failures.pop(session_id, None)
-                self.session_retry_after.pop(session_id, None)
+                if session_id not in self.file_drains and self.session_retry_after.get(session_id, 0) <= time.monotonic():
+                    self.session_failures.pop(session_id, None)
+                    self.session_retry_after.pop(session_id, None)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -11082,20 +11222,57 @@ class Bridge:
             return AssistantRecordsRead((), 0, scan_offset=0), (), current_size, "", "", True
         return result, skipped_ids, current_size, scan_fingerprint, checkpoint_fingerprint, reset_occurrences
 
-    @staticmethod
-    def _retire_transcript_result(result: AssistantRecordsRead, pending_tools) -> AssistantRecordsRead:
-        """Release validated output when a newer Claude generation takes over."""
-        tool_ids = set(pending_tools if isinstance(pending_tools, dict) else pending_tools.values)
-        tool_ids.update(result.pending_tools)
-        return replace(
-            result,
-            records=tuple(sorted((*result.records, *result.deferred_records),
-                                 key=lambda record: (record.start_offset, record.order))),
-            new_offset=result.scan_offset,
-            partial_start=None,
-            pending_tools={tool_id: None for tool_id in tool_ids},
-            deferred_records=(),
-        )
+    async def _stop_reply_coverage(self, session_id: str, source: dict, prompt_end: int | None,
+                                   offset: int, record_uuid: str, answer: str,
+                                   path: Path | None) -> tuple[bool, str]:
+        """Find queued text for this Stop and return any text still needing delivery."""
+        digest = text_digest(answer)
+        record_prefix = f"uuid:{record_uuid}:text:" if record_uuid else ""
+        matching_rows: list[list[AssistantRecord]] = []
+        if path is not None:
+            tail = await asyncio.to_thread(bounded_tail_start, path)
+            start = tail if record_prefix else max(offset, tail)
+            parsed = await asyncio.to_thread(read_assistant_records, path, start, {},
+                                             pending_tools={}, prompt_end=prompt_end)
+            texts_by_row: dict[int, list[AssistantRecord]] = defaultdict(list)
+            for record in (*parsed.records, *parsed.deferred_records):
+                if not record.text or record.claude_session_id not in ("", source["claude_session_id"]):
+                    continue
+                if record_prefix:
+                    if not record.record_id.startswith(record_prefix):
+                        continue
+                elif record.prompt_end != prompt_end or record.start_offset < (prompt_end or 0):
+                    continue
+                texts_by_row[record.start_offset].append(record)
+            matching_rows = [row for row in texts_by_row.values()
+                             if text_digest("\n\n".join(record.text for record in row)) == digest]
+
+        # A baseline marks records seen without taking delivery ownership.
+        owned = await asyncio.to_thread(self.state.owned_reply_records, session_id,
+            {record.record_id for row in matching_rows for record in row})
+        if any(all(record.record_id in owned for record in row) for row in matching_rows):
+            return True, ""
+
+        # A large or unavailable row may be beyond the bounded read. Use the
+        # queue's text evidence, scoped by UUID or by the admitted prompt.
+        durable_rows: dict[tuple[int, str], dict[int, str]] = defaultdict(dict)
+        for offset_in_file, identity, normalized in await asyncio.to_thread(
+                self.state.stop_records, session_id, source["transcript_path"], source["claude_session_id"],
+                prompt_end, offset, hashlib.sha256(answer.encode()).hexdigest(), digest, record_prefix):
+            if normalized is None:
+                continue
+            row_identity, _, index = identity.rsplit(":", 2)
+            durable_rows[offset_in_file, row_identity][int(index)] = normalized
+        normalized_answer = normalize_reply(redact(answer))
+        if any("".join(parts[index] for index in sorted(parts)) == normalized_answer
+               for parts in durable_rows.values()):
+            return True, ""
+
+        for row in reversed(matching_rows):
+            missing = [record.text for record in row if record.record_id not in owned]
+            if len(missing) < len(row):
+                return False, "\n\n".join(missing)
+        return False, answer
 
     async def _consume_stop_fallback(self, session_id: str, record: AssistantRecord,
                                      path: Path, claude_id: str) -> bool:
@@ -11104,40 +11281,41 @@ class Bridge:
         claude_id = record.claude_session_id or claude_id
         key = "stop_fallbacks:" + session_id
         fallbacks = json.loads(self.state.get_setting(key) or "[]")
+        identity = record.record_id.rsplit(":text:", 1)[0]
         siblings = None
         for item in fallbacks:
-            if (item["transcript_path"] != str(path.resolve())
-                    or item["claude_session_id"] != claude_id
-                    or record.start_offset < item["start_offset"]):
+            if item["claude_session_id"] != claude_id or item["transcript_path"] != str(path.resolve()):
                 continue
-            if siblings is None:
-                parsed = await asyncio.to_thread(read_assistant_records, path, record.start_offset, {},
-                    pending_tools={}, end_offset=record.new_offset)
-                siblings = [part for part in (*parsed.records, *parsed.deferred_records)
-                            if part.start_offset == record.start_offset and part.text]
-            if text_digest("\n\n".join(part.text for part in siblings)) != text_digest(item["text"]):
+            # A prepared fallback alone owns nothing. Pending and unknown
+            # sends own the reply until the queue resolves them.
+            if self.state.delivery_status(session_id, "hook:" + item["event_id"]) in (None, "cancelled"):
                 continue
             if item.get("record_uuid"):
-                if not record.record_id.startswith("uuid:" + item["record_uuid"] + ":text:"):
+                if identity != "uuid:" + item["record_uuid"]:
                     continue
             else:
+                if record.start_offset < item["start_offset"]:
+                    continue
                 prompt = record.prompt_end
                 if prompt is None:
                     prompt = await asyncio.to_thread(latest_user_prompt_end, path, record.start_offset,
                                                      max_bytes=RECOVERY_WINDOW)
                 if prompt != item.get("prompt_end"):
                     continue
-            # Queue ownership includes unknown sends; matching the row to its
-            # durable hook delivery avoids an independent duplicate send.
-            delivery = next((delivery for delivery in self.state.deliveries(session_id, pending_only=False)
-                             if delivery["source_key"] == "hook:" + item["event_id"]), None)
-            if delivery is None or delivery["status"] == "cancelled":
+            row_digest = record.normalized_row_hash or text_digest(record.text)
+            if row_digest != text_digest(item["text"]):
                 continue
-            for part in siblings:
-                self.state.mark_record_seen(session_id, part.record_id)
-            fallbacks.remove(item)
-            self.state.set_setting(key, json.dumps(fallbacks))
-            return True
+            if siblings is None:
+                parsed = await asyncio.to_thread(read_assistant_records, path, record.start_offset, {},
+                    pending_tools={}, end_offset=record.new_offset)
+                siblings = [part for part in (*parsed.records, *parsed.deferred_records)
+                            if part.start_offset == record.start_offset and part.text]
+            if text_digest("\n\n".join(part.text for part in siblings)) != row_digest:
+                continue
+            if self.state.consume_stop_fallback(session_id, item["event_id"],
+                    [other for other in fallbacks if other is not item],
+                    [part.record_id for part in siblings]):
+                return True
         return False
 
     def _display_owns_record(self, session_id: str, source: dict) -> bool:
@@ -11356,11 +11534,7 @@ class Bridge:
         if not self._safe_transcript(path, session_id=session_id):
             return False
         cursor = self.state.live_cursor(session_id)
-        if historical:
-            # Historical events own their checkpoint, never the current
-            # session's live/response cursor or pending files.
-            cursor = None
-        if cursor is None and not historical:
+        if cursor is None:
             response = self.state.cursor(session_id)
             if response is not None and (
                 response.get("claude_session_id") != claude_session_id
@@ -11375,12 +11549,6 @@ class Bridge:
         )
         if changed:
             old_path = str(cursor.get("transcript_path") or "")
-            if old_path:
-                await self._flush_live(
-                    application, session_id=session_id, title=title,
-                    claude_session_id=str(cursor.get("claude_session_id") or ""),
-                    transcript=old_path, status="stopped", retire_generation=True,
-                )
             if not old_path or not Path(old_path).is_file():
                 self._enqueue_text(session_id, title,
                     tr("history.file_unavailable"),
@@ -11416,7 +11584,7 @@ class Bridge:
             (result, skipped_ids, current_size, scan_fingerprint,
              checkpoint_fingerprint, reset_occurrences) = await asyncio.to_thread(
                 self._scan_live_transcript, path, generation, occurrences, pending_tools,
-                cursor, {} if historical else (self.state.cursor(session_id) or {}), changed or historical,
+                cursor, self.state.cursor(session_id) or {}, changed,
                 claude_session_id, status,
             )
         except FileNotFoundError:
@@ -11447,13 +11615,10 @@ class Bridge:
         if skipped_ids:
             await asyncio.to_thread(self.state.mark_records_seen, session_id,
                                     (identity for identity in skipped_ids if identity not in preserved_ids))
-        if retire_generation:
-            result = await asyncio.to_thread(self._retire_transcript_result, result, pending_tools)
-        if not retire_generation:
-            for prompt, tool_id, version, created_at, generation_id in result.tool_turns:
-                if created_at >= self.started_at and generation_id in (None, claude_session_id):
-                    self.display_monitor.transcript_tool(session_id, claude_session_id, version,
-                                                         prompt, tool_id, time.monotonic())
+        for prompt, tool_id, version, created_at, generation_id in result.tool_turns:
+            if created_at >= self.started_at and generation_id in (None, claude_session_id):
+                self.display_monitor.transcript_tool(session_id, claude_session_id, version,
+                                                     prompt, tool_id, time.monotonic())
         queued = False
         ready = await asyncio.to_thread(
             self.state.ready_transcript_records, session_id, transcript, claude_session_id,
@@ -11531,10 +11696,9 @@ class Bridge:
         )
         if stat_value is not None and checkpoint_fingerprint:
             self.transcript_stats[stat_key] = (*stat_value[:5], result.scan_offset, checkpoint_fingerprint)
-        if not historical:
-            self.state.save_live_cursor(session_id, claude_session_id=claude_session_id,
-                                        transcript_path=transcript, byte_offset=committed_offset)
-        if queued and not historical:
+        self.state.save_live_cursor(session_id, claude_session_id=claude_session_id,
+                                    transcript_path=transcript, byte_offset=committed_offset)
+        if queued:
             response = self.state.cursor(session_id) or {}
             if response.get("pending"):
                 self._mark_live_coverage(session_id, claude_session_id, int(response.get("byte_offset", 0)))
@@ -11787,6 +11951,9 @@ class Bridge:
         await self.topics.refresh(bot)
         self.lost_message_task = asyncio.create_task(self._watch_lost_messages(bot))
         await self._delete_expired_messages(bot)
+        # Before any recovery cards, including stopped and resumed sessions.
+        for session_id in self.state.queued_attachment_sessions(startup=True):
+            await self._adopt_late_acknowledgments(None, session_id)
         await self._sync_delivery_signals(bot)
         # One bounded scan; busy sessions stay gated in StarlingClient while
         # independent retries run alongside polling.
@@ -11812,7 +11979,6 @@ class Bridge:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
                 setattr(self, name, None)
-        await self._stop_voice_task()
         await self._stop_attachment_tasks()
         await self.starling.close()
         if self.registry_refresh_task is not None:

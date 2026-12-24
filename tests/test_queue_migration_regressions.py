@@ -59,6 +59,21 @@ class QueueMigrationTests(unittest.TestCase):
         self.assertEqual(self.state.attachment_batches(dirty_only=True), [])
         self.assertEqual(self.state.uncertain_attachment_deliveries(batch)[0]["id"], delivery_id)
 
+    def test_summary_query_excludes_history_and_removed_items(self):
+        for number, outcome in enumerate(("delivered", "failed", "uncertain", "removed", "pending"), 1):
+            self.state.enqueue_attachment_text(outcome, outcome, telegram_message_id=number)
+            delivery = self.state.prepare_attachment_delivery(outcome, force=True)
+            if outcome == "pending":
+                continue
+            if outcome == "removed":
+                self.state.clear_attachments(outcome, item_ids=[self.state.attachment_for_message(number)["id"]])
+                continue
+            self.state.start_attachment_delivery(delivery["id"])
+            self.state.finish_attachment_delivery(delivery["id"], None if outcome == "delivered" else "error",
+                                                  permanent=outcome == "failed", uncertain=outcome == "uncertain")
+        self.assertEqual([row["status"] for row in self.state.attachment_summary_items()],
+                         ["failed", "uncertain", "pending"])
+
     def test_legacy_batches_stay_quiet_when_poll_finds_session_unavailable(self):
         for number in range(10):
             batch = self.state.enqueue_attachment_text("dead", str(number), now=number)

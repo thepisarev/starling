@@ -201,7 +201,8 @@ class ControlQuestionRetryTests(unittest.IsolatedAsyncioTestCase):
     def test_explicit_retry_of_failed_control_uses_new_receipt(self):
         delivery = self.control_delivery()
         self.bridge.state.finish_attachment_delivery(delivery["id"], "unsupported", permanent=True)
-        self.bridge.state.retry_attachments("s-one")
+        item = self.bridge.state.attachment_for_message(1)
+        self.bridge.state.retry_attachments("s-one", failed_ids=(item["id"],))
         retry = self.bridge.state.prepare_attachment_delivery("s-one", force=True)
         self.assertIsNotNone(retry)
         self.assertNotEqual(retry["id"], delivery["id"])
@@ -337,6 +338,56 @@ class SubmittedControlTests(ControlQuestionRetryTests):
         self.bridge._control_left_composer_ready = AsyncMock(return_value=False)
         await self.bridge._deliver_control(delivery, self.bot)
         self.assertEqual(self.bridge.state.attachment_items()[0]["status"], "uncertain")
+
+    async def unconfirmed_behind_busy_screen(self, kind, value):
+        """23.12: Claude ran /model minutes after Enter, the one check saw no composer."""
+        delivery = self.control_delivery(kind=kind, value=value)
+        self.bridge.state.enqueue_attachment_text("s-one", "next", telegram_message_id=2)
+
+        async def submitted_unconfirmed(update, kind, value, **_kwargs):
+            self.assertTrue(self.bridge.state.start_attachment_delivery(delivery["id"]))
+            update._control_send_attempted = True
+            update._control_submitted = True
+            return False
+
+        self.bridge._execute_control_command = submitted_unconfirmed
+        self.bot = FakeBot()
+        self.bridge._control_left_composer_ready = AsyncMock(return_value=False)
+        await self.bridge._deliver_control(delivery, self.bot)
+        self.assertEqual(self.statuses(), ["uncertain", "pending"])
+        # Not a live session: the pass only reaches the receipt checks.
+        self.bridge._eligible_session = AsyncMock(return_value=False)
+        self.bridge.registry_suspended = True
+
+    def statuses(self):
+        return [item["status"] for item in self.bridge.state.attachment_items()]
+
+    async def queue_pass(self):
+        getattr(self.bridge, "control_rechecks", {}).clear()  # the pause between checks has passed
+        await self.bridge._process_attachment_queue(SimpleNamespace(bot=self.bot))
+
+    async def test_queue_resumes_once_the_composer_is_free_again(self):
+        await self.unconfirmed_behind_busy_screen("model", "opus")
+        await self.queue_pass()
+        self.assertEqual(self.statuses(), ["uncertain", "pending"], "still busy: nothing changes")
+        self.bridge._control_left_composer_ready = AsyncMock(return_value=True)
+        await self.queue_pass()
+        self.assertEqual(self.statuses(), ["delivered", "pending"])
+        self.assertIsNotNone(self.bridge.state.prepare_attachment_delivery("s-one", force=True))
+        await self.queue_pass()
+        self.assertEqual(sum("/model отправлена" in m.text for m in self.bot.messages), 1, "one notice")
+
+    async def test_commands_that_are_not_repeatable_still_wait_for_the_owner(self):
+        await self.unconfirmed_behind_busy_screen("command", "/clear")
+        self.bridge._control_left_composer_ready = AsyncMock(return_value=True)
+        await self.queue_pass()
+        self.assertEqual(self.statuses(), ["uncertain", "pending"])
+
+    async def test_checks_of_the_screen_are_paced(self):
+        await self.unconfirmed_behind_busy_screen("effort", "high")
+        for _ in range(3):
+            await self.bridge._process_attachment_queue(SimpleNamespace(bot=self.bot))
+        self.assertEqual(self.bridge._control_left_composer_ready.await_count, 2, "one at send, one in three passes")
 
 
 if __name__ == "__main__":

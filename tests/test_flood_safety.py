@@ -631,6 +631,29 @@ class FloodSafetyTests(unittest.IsolatedAsyncioTestCase):
         await self.bridge._watch_once(self.app, [])
         self.assertEqual(len(self.bot.messages), 1)
 
+    async def test_restart_resumes_only_the_same_recent_stopped_turn(self):
+        stamp = datetime.fromtimestamp(time.time() - 10, timezone.utc).isoformat()
+        self.config.workspaces_dir.mkdir()
+        source = self.config.workspaces_dir / 'final.txt'
+        source.write_text('fresh file')
+        rows = [{'type': 'assistant', 'uuid': str(i), 'sessionId': self.path.stem,
+                 'timestamp': stamp, 'message': {'content': f'final {i}'}} for i in range(18)]
+        rows[8:8] = self.file_rows(source, 'final-tool', stamp)
+        self.pending_final(rows)
+        await self.bridge._watch_once(self.app, [])
+        self.assertEqual(len(self.bot.messages), 8)
+        self.bridge = self.make_bridge()
+        await self.bridge._watch_once(self.app, [])
+        self.assertEqual(len(set(self.bot.messages)), 16)
+        self.assertEqual(sum("document:final.txt" in text for _, text in self.bot.messages), 1)
+        with self.path.open("a") as stream:
+            stream.write(json.dumps({"type": "user", "sessionId": self.path.stem,
+                                     "message": {"content": "new turn"}}) + "\n")
+        self.bridge = self.make_bridge()
+        await self.bridge._watch_once(self.app, [])
+        self.assertEqual(len(self.bot.messages), 16)
+        self.assertFalse(self.bridge.state.deliveries("s-final"))
+
     async def test_new_active_owner_cancels_deferred_stopped_final(self):
         stamp = datetime.fromtimestamp(time.time() - 10, timezone.utc).isoformat()
         rows = [{'type': 'assistant', 'uuid': str(index), 'sessionId': self.path.stem,
@@ -639,10 +662,42 @@ class FloodSafetyTests(unittest.IsolatedAsyncioTestCase):
         await self.bridge._watch_once(self.app, [])
         self.assertEqual(len(self.bot.messages), 8)
         self.assertEqual(len(self.bridge.state.deliveries('s-final')), 4)
+        self.bridge = self.make_bridge()
         await self.bridge._watch_once(self.app, [self.info])
         await self.bridge._process_outbox(self.app, [self.info])
         self.assertEqual(len(self.bot.messages), 8)
         self.assertEqual(self.bridge.state.deliveries('s-final'), [])
+
+    async def test_paced_stopped_final_waits_for_registry_recovery(self):
+        clock = OutgoingClock().start(self)
+        owners = [{'id': 's-other', 'active': True}, {'id': 's-spare', 'active': True}]
+        self.bridge._set_live_owners(owners, fresh_poll=True)
+        stamp = datetime.fromtimestamp(time.time() - 10, timezone.utc).isoformat()
+        self.pending_final([{'type': 'assistant', 'uuid': 'paused-final', 'sessionId': self.path.stem,
+                             'timestamp': stamp, 'message': {'content': 'queued final'}}])
+        self.bridge.pass_sends['s-final'] = 8
+        await self.bridge._watch_stopped_pending(self.app)
+        item, = self.bridge.state.deliveries('s-final')
+        self.bridge.pass_sends.clear()
+        self.bridge.state.set_setting('outgoing_times', json.dumps([clock.now]))
+
+        async def shrink_while_waiting(delay):
+            self.bridge._set_live_owners(owners[:1], fresh_poll=True)
+            await clock.sleep(delay)
+
+        with patch('starling.bot._outgoing_sleep', side_effect=shrink_while_waiting):
+            await self.bridge._drain_deliveries(self.app, 's-final')
+        self.assertTrue(self.bridge.registry_suspended)
+        self.assertTrue(clock.delays)
+        self.assertEqual(self.bot.messages, [])
+        self.assertEqual(self.bridge.state.delivery(item['id']), item)
+
+        self.bridge._set_live_owners(owners, fresh_poll=True)
+        await self.bridge._drain_deliveries(self.app, 's-final')
+        await self.bridge._drain_deliveries(self.app, 's-final')
+        self.assertEqual(len(self.bot.messages), 1)
+        self.assertIn('queued final', self.bot.messages[0][1])
+        self.assertEqual(self.bridge.state.delivery(item['id'])['status'], 'sent')
 
     async def test_ambiguous_active_claims_prevent_stopped_final_across_phases(self):
         stamp = datetime.fromtimestamp(time.time() - 10, timezone.utc).isoformat()

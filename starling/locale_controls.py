@@ -63,6 +63,7 @@ EN = {
     "bridge.control.timeout": "Claude didn't confirm the command within 15 seconds. Status unknown. Check /context.",
     "bridge.control.tui_busy": "Claude's terminal shows work in progress. Command wasn't sent.",
     "bridge.control.unconfirmed": "result unconfirmed",
+    "bridge.control.no_answer_in_time": "Claude did not answer in time.",
     "bridge.control.unconfirmed_notice": (
         "⚠️ /{control_kind} sent, but the result is unconfirmed: {detail}\n"
         "Queue resumed. Check /context."
@@ -453,6 +454,7 @@ RU = {
     "bridge.control.timeout": "Состояние неизвестно, смотри /context: Claude не подтвердил команду за 15 секунд.",
     "bridge.control.tui_busy": "TUI Claude показывает активную работу; команда не отправлена.",
     "bridge.control.unconfirmed": "результат не подтверждён",
+    "bridge.control.no_answer_in_time": "Claude не ответил вовремя.",
     "bridge.control.unconfirmed_notice": (
         "⚠️ /{control_kind} отправлена, но результат не подтверждён: {detail}\n"
         "Очередь продолжена. Проверь /context."

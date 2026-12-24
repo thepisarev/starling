@@ -6,6 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from starling.transcript import read_assistant_records
 import test_watermark_safety as fixtures
 from test_flood_safety import OutgoingClock
 
@@ -33,6 +34,10 @@ class WatermarkRevisionTests(unittest.IsolatedAsyncioTestCase):
 
     def watermark(self):
         return self.bridge.state.transcript_watermark('s-live', str(self.path), self.path.stem)
+
+    def delivery_status(self, source_key):
+        return next((item['status'] for item in self.bridge.state.deliveries('s-live', pending_only=False)
+                     if item['source_key'] == source_key), None)
 
     async def test_future_system_timestamp_cannot_hide_next_answer(self):
         await self.tick()
@@ -144,6 +149,49 @@ class WatermarkRevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(text.startswith('document:report.txt:') for _, text in self.bot.messages), 1)
         self.assertEqual(len(self.bot.messages), 2)
 
+    async def test_delivered_record_owns_stop_reply_past_response_cursor(self):
+        await self.tick()
+        answer = 'delivered answer before Stop'
+        identity = 'final-record'
+        self.append_rows(self.row(answer, self.now - 0.5, identity))
+        await self.tick()
+        self.assertEqual(self.bot.messages, [(100, answer)])
+
+        # The response cursor can move past a record while its Stop is in flight.
+        with patch('time.time', return_value=self.now):
+            self.pending_cursor()
+        event = self.stop(answer, _last_assistant_uuid=identity,
+                          _transcript_size=self.path.stat().st_size)
+        await self.bridge._handle_event(self.app, 'late-stop', event, titles={})
+        with patch('time.time', return_value=self.now + 6):
+            self.assertTrue(await self.bridge._handle_event(self.app, 'late-stop', event, titles={}))
+        self.assertEqual(self.bot.messages, [(100, answer)])
+        self.assertIsNone(self.delivery_status('hook:late-stop'))
+
+    async def test_unknown_record_owns_stop_reply(self):
+        await self.tick()
+        with patch('time.time', return_value=self.now - 1):
+            self.pending_cursor()
+        answer = 'answer with lost receipt'
+        self.bridge.state.set_setting('delivery_paused', '1')
+        self.append_rows(self.row(answer, self.now - 0.5, 'unknown-record'))
+        await self.tick()
+        item, = self.bridge.state.deliveries()
+        item['payload']['parts'][0]['status'] = 'sending'
+        self.bridge.state.update_delivery(item['id'], payload=item['payload'])
+        self.bridge.state.set_setting('delivery_paused', '0')
+        self.bridge = self.make_bridge()
+        await self.tick()
+        self.assertEqual(self.delivery_status('record:uuid:unknown-record:text:0'), 'unknown')
+        with patch('time.time', return_value=self.now - 1):
+            self.bridge.state.save_cursor('s-live', claude_session_id=self.path.stem,
+                transcript_path=str(self.path), byte_offset=0, last_status='busy', pending=True)
+
+        event = self.stop(answer, _last_assistant_uuid='unknown-record')
+        self.assertTrue(await self.bridge._handle_event(self.app, 'unknown-stop', event, titles={}))
+        self.assertIsNone(self.delivery_status('hook:unknown-stop'))
+        self.assertNotIn((100, answer), self.bot.messages)
+
     async def test_stop_fallback_deduplicates_later_record_without_suppressing_file(self):
         await self.tick()
         floor = self.watermark()
@@ -154,6 +202,7 @@ class WatermarkRevisionTests(unittest.IsolatedAsyncioTestCase):
         with patch('time.time', return_value=self.now + 6):
             await self.bridge._handle_event(self.app, 'fallback-stop', event, titles={})
         self.assertEqual(self.bot.messages, [(100, 'fallback answer')])
+        self.assertEqual(self.delivery_status('hook:fallback-stop'), 'sent')
         self.assertEqual(self.watermark(), floor, 'hook delivery is not a transcript timestamp')
         self.config.workspaces_dir.mkdir()
         source = self.config.workspaces_dir / 'late-file.txt'
@@ -167,6 +216,33 @@ class WatermarkRevisionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(text == 'fallback answer' for _, text in self.bot.messages), 1)
         self.assertEqual(sum(text.startswith('document:late-file.txt:') for _, text in self.bot.messages), 1)
         self.assertEqual(len(self.bot.messages), 2)
+        self.assertIsNone(self.delivery_status('record:uuid:fallback answer:text:0'))
+        self.assertEqual(self.bridge.state.owned_reply_records('s-live', {'uuid:fallback answer:text:0'}),
+                         {'uuid:fallback answer:text:0'})
+
+    async def test_stop_fallback_only_sends_unowned_text_blocks(self):
+        await self.tick()
+        with patch('time.time', return_value=self.now - 1):
+            self.pending_cursor()
+        row = self.row('first text block', self.now - 0.5, 'split-answer')
+        row['message']['content'].extend([
+            {'type': 'tool_use', 'name': 'SendUserFile', 'id': 'waiting-file',
+             'input': {'files': ['/not-yet-confirmed.txt']}},
+            {'type': 'text', 'text': 'last text block'},
+        ])
+        self.append_rows(row)
+        parsed = read_assistant_records(self.path, 0, {}, pending_tools={})
+        first = parsed.deferred_records[0]
+        source = self.bridge._record_source('s-live', first, str(self.path), self.path.stem)
+        self.bridge._enqueue_text('s-live', 'live', first.text, 'record:' + first.record_id, source=source)
+        self.bridge.state.mark_record_seen('s-live', first.record_id)
+        await self.tick()
+        self.assertEqual(self.bot.messages, [(100, 'first text block')])
+        event = self.stop('first text block\n\nlast text block', _last_assistant_uuid='split-answer')
+        self.assertFalse(await self.bridge._handle_event(self.app, 'split-stop', event, titles={}))
+        with patch('time.time', return_value=self.now + 6):
+            self.assertTrue(await self.bridge._handle_event(self.app, 'split-stop', event, titles={}))
+        self.assertEqual(self.bot.messages, [(100, 'first text block'), (100, 'last text block')])
 
     async def test_partial_live_answer_does_not_suppress_missing_final_stop_text(self):
         await self.tick()

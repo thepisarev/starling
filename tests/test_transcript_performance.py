@@ -131,6 +131,22 @@ class TranscriptPerformanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(app.bot.messages), 1)
             self.assertIn("fresh dated reply", app.bot.messages[0][1])
 
+    def test_repair_queries_only_missing_identities_at_the_latest_timestamp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = StateStore(Path(directory) / "state.db")
+            self.addCleanup(db.close)
+            path = str(Path(directory).resolve() / "transcript")
+            now = time.time()
+            for key, stamp in (("old", now - 5), ("one", now), ("two", now), ("future", now + 500)):
+                source = dict(origin="transcript", timestamp=stamp, record_id=key,
+                              transcript_path=path, claude_session_id="c")
+                db.complete_delivery(db.enqueue_delivery("s", "record:" + key, {"source": source}))
+            rows = db.unsettled_watermark_sources("s", path, "c", 0, now)
+            self.assertEqual({r["record_id"] for r in rows}, {"one", "two"})
+            db.advance_transcript_watermark("s", path, "c", now, "one")
+            rows = db.unsettled_watermark_sources("s", path, "c", now, now)
+            self.assertEqual([r["record_id"] for r in rows], ["two"])
+
     async def test_stop_uses_durable_provenance_for_a_row_larger_than_hook_tail(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -145,6 +161,16 @@ class TranscriptPerformanceTests(unittest.IsolatedAsyncioTestCase):
                 "sessionId": "c", "transcript": str(path), "status": "busy"}}
             bridge.starling = test_watcher.FakeStarling([info])
             app = SimpleNamespace(bot=test_watcher.FakeBot())
+            # Neither baseline repair nor Stop may hydrate old sent parts.
+            old = bridge.state.enqueue_delivery("s-one", "record:old", {"parts": [{"text": "old"}]})
+            bridge.state.complete_delivery(old)
+            read = bridge.state.delivery
+
+            def pending_only(key):
+                self.assertNotEqual(key, old)
+                return read(key)
+
+            bridge.state.delivery = pending_only
             await bridge._watch_once(app, [info])
             bridge.state.save_cursor("s-one", claude_session_id="c", transcript_path=str(path),
                                      byte_offset=offset, last_status="busy", pending=True)

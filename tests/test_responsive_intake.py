@@ -51,6 +51,14 @@ class ResponsiveIntakeTests(unittest.IsolatedAsyncioTestCase):
         await self.bridge.text(update, self.application)
         return update
 
+    async def test_indented_path_is_claimed_with_the_prompt_once(self):
+        self.bridge._schedule_attachment_queue = Mock()
+        text = "  /tmp/report.txt проверь"
+        await self.receive_text(17, text)
+        with self.assertRaises(ApplicationHandlerStop):
+            await self.receive_text(17, text)
+        self.assertEqual([item["caption"] for item in self.items()], [text.strip()])
+
     async def wait_workers(self):
         while self.bridge.attachment_tasks:
             await asyncio.gather(*list(self.bridge.attachment_tasks.values()))
@@ -175,7 +183,10 @@ class ResponsiveIntakeTests(unittest.IsolatedAsyncioTestCase):
         await self.bridge._process_attachment_queue(self.application, force=True)
         self.assertEqual(self.starling.send.await_count, 1)
         self.assertEqual([r["status"] for r in self.items()], ["uncertain", "pending"])
-        self.assertIsNone(self.bridge.state.attachment_next_wake("s-one"))
+        # The timer rechecks only the receipt. Even a forced pass above
+        # cannot paste the waiting prompt while the first is uncertain.
+        now = time.time()
+        self.assertEqual(self.bridge.state.attachment_next_wake("s-one", now=now), now + 5)
 
     def question(self, event_id="question", session_id="s-one"):
         return {"event_id": str(uuid.uuid5(uuid.NAMESPACE_DNS, event_id)), "session_id": session_id, "index": 0,

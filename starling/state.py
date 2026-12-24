@@ -22,6 +22,7 @@ from .i18n import CATALOGS, tr
 
 # How long a queued command waits for Claude's turn without a visible card.
 CLAUDE_WORKING_QUIET_SECONDS = 15 * 60
+ATTACHMENT_PROMPT_BYTES = 64 * 1024
 # Pre-send refusals that only mean "Claude is mid-turn right now".
 CLAUDE_WORKING_REFUSALS = (
     "bridge.control.busy", "bridge.control.pending_reply",
@@ -247,6 +248,12 @@ class StateStore:
                 record_id TEXT NOT NULL,
                 PRIMARY KEY(session_id,record_id)
             );
+            CREATE TABLE IF NOT EXISTS stop_reply_claims (
+                session_id TEXT NOT NULL,
+                record_id TEXT NOT NULL,
+                delivery_id TEXT NOT NULL,
+                PRIMARY KEY(session_id,record_id)
+            );
             CREATE TABLE IF NOT EXISTS transcript_watermarks (
                 transcript_path TEXT NOT NULL,
                 claude_session_id TEXT NOT NULL,
@@ -342,6 +349,7 @@ class StateStore:
                 "inbox_only": "INTEGER NOT NULL DEFAULT 0",
                 "download_status": "TEXT NOT NULL DEFAULT 'ready'",
                 "download_attempts": "INTEGER NOT NULL DEFAULT 0",
+                "voice_retry_started": "REAL",
                 "same_error_attempts": "INTEGER NOT NULL DEFAULT 0",
                 "next_download_at": "REAL NOT NULL DEFAULT 0", "completed_at": "REAL",
                 "signal_chat_id": "INTEGER", "receipt_message_id": "INTEGER",
@@ -408,6 +416,9 @@ class StateStore:
                 ON attachment_queue(session_id,queue_order,id)
                 WHERE status IN ('pending','blocked','inserting','uncertain') AND removed=0;
             CREATE INDEX IF NOT EXISTS attachment_queue_delivery_idx ON attachment_queue(delivery_id);
+            CREATE INDEX IF NOT EXISTS attachment_queue_uncertain_idx
+                ON attachment_queue(session_id,delivery_id)
+                WHERE status='uncertain' AND removed=0;
             CREATE INDEX IF NOT EXISTS attachment_queue_failed_idx
                 ON attachment_queue(session_id,queue_order,id,batch_id)
                 WHERE status='failed' AND removed=0;
@@ -730,6 +741,23 @@ class StateStore:
             result["payload"]["parts"] = [json.loads(part[0]) for part in parts]
         return result
 
+    def stopped_finals(self) -> dict[str, dict]:
+        """Recover only pending admissions, without loading message parts."""
+        return {key: json.loads(proof) for key, proof in self._db.execute(
+            "SELECT id,json_extract(payload,'$.stopped_final') FROM delivery_items "
+            "WHERE status NOT IN ('sent','cancelled') AND json_type(payload,'$.stopped_final')='object'")}
+
+    def has_outgoing_work(self) -> bool:
+        return bool(self._db.execute(
+            "SELECT EXISTS(SELECT 1 FROM delivery_items WHERE status NOT IN ('sent','cancelled'))"
+        ).fetchone()[0])
+
+    def outgoing_sessions(self) -> list[str]:
+        return [sid for (sid,) in self._db.execute(
+            "SELECT DISTINCT session_id FROM delivery_items "
+            "WHERE status NOT IN ('sent','cancelled') ORDER BY session_id"
+        )]
+
     def deliveries(self, session_id: str | None = None, *, pending_only: bool = True) -> list[dict]:
         sql = "SELECT id FROM delivery_items WHERE 1=1"
         args = []
@@ -740,6 +768,74 @@ class StateStore:
             sql += " AND status NOT IN ('sent','cancelled')"
         sql += " ORDER BY session_id,sequence,created_at,id"
         return [self.delivery(row[0]) for row in self._db.execute(sql, args).fetchall()]
+
+    def unsettled_watermark_sources(self, session: str, path: str, generation: str,
+                                    floor: float, now: float) -> list[dict]:
+        """Repair only the frontier, including identities tied at its timestamp."""
+        with closing(sqlite3.connect(self._path, timeout=5)) as db:
+            rows = db.execute("""
+                WITH recent AS (
+                    SELECT json_extract(payload,'$.source.timestamp') AS stamp,
+                           json_extract(payload,'$.source.record_id') AS record
+                    FROM delivery_items
+                    WHERE session_id=? AND status IN ('sent','cancelled')
+                      AND json_extract(payload,'$.source.origin')='transcript'
+                      AND json_extract(payload,'$.source.transcript_path')=?
+                      AND json_extract(payload,'$.source.claude_session_id')=?
+                      AND stamp BETWEEN ? AND ? AND record IS NOT NULL
+                    ORDER BY stamp DESC, sequence DESC LIMIT 2048
+                )
+                SELECT stamp,record FROM recent WHERE stamp=(SELECT MAX(stamp) FROM recent)
+                  AND NOT EXISTS (SELECT 1 FROM watermark_identities
+                      WHERE transcript_path=? AND claude_session_id=? AND timestamp=stamp AND record_id=record)
+            """, (session, path, generation, floor, now + 120, path, generation))
+            return [dict(timestamp=stamp, record_id=record, origin="transcript",
+                         transcript_path=path, claude_session_id=generation) for stamp, record in rows]
+
+    def stop_records(self, session: str, path: str, generation: str, prompt_end: int | None,
+                     offset: int, answer_hash: str, digest: str, record_prefix: str
+                     ) -> list[tuple[int, str, str]]:
+        """Fetch durable text evidence without loading delivery parts."""
+        with closing(sqlite3.connect(self._path, timeout=5)) as db:
+            return db.execute("""
+                SELECT json_extract(payload,'$.source.start_offset') AS start,
+                       json_extract(payload,'$.source.record_id') AS record,
+                       json_extract(payload,'$.source.reply_normalized')
+                FROM delivery_items WHERE session_id=? AND record IS NOT NULL
+                  AND (source_key='record:' || record
+                       OR (source_key='stopped-final:' || record AND status!='cancelled'))
+                  AND json_extract(payload,'$.source.transcript_path')=?
+                  AND json_extract(payload,'$.source.claude_session_id')=?
+                  AND CASE WHEN ? != '' THEN substr(record,1,length(?))=?
+                           ELSE start>=? AND json_extract(payload,'$.source.prompt_end') IS ? END
+                  AND (json_extract(payload,'$.source.row_text_hash')=?
+                       OR json_extract(payload,'$.source.reply_digest')=?)
+            """, (session, path, generation, record_prefix, record_prefix, record_prefix,
+                  offset, prompt_end, answer_hash, digest)).fetchall()
+
+    def owned_reply_records(self, session: str, records: set[str]) -> set[str]:
+        """Resolve exact reply ownership, including uncertain sends awaiting a decision."""
+        if not records:
+            return set()
+        with closing(sqlite3.connect(self._path, timeout=5)) as db:
+            return {record for (record,) in db.execute("""
+                SELECT value FROM json_each(?) WHERE EXISTS (
+                    SELECT 1 FROM delivery_items WHERE session_id=? AND (
+                        source_key='record:' || value
+                        OR (source_key='stopped-final:' || value AND status!='cancelled'))
+                ) OR EXISTS (
+                    SELECT 1 FROM delivery_items d JOIN display_reply_claims c ON d.id=c.delivery_id
+                    WHERE d.session_id=? AND c.record_id=value AND d.status!='cancelled'
+                ) OR EXISTS (
+                    SELECT 1 FROM stop_reply_claims c JOIN delivery_items d ON d.id=c.delivery_id
+                    WHERE c.session_id=? AND c.record_id=value AND d.status!='cancelled'
+                )
+            """, (json.dumps(list(records)), session, session, session))}
+
+    def delivery_status(self, session: str, source_key: str) -> str | None:
+        row = self._db.execute("SELECT status FROM delivery_items WHERE session_id=? AND source_key=?",
+                               (session, source_key)).fetchone()
+        return row[0] if row else None
 
     def display_matcher(self, session: str, source: dict) -> OrderedReplyMatcher:
         """Read only the delivery evidence for this stop, in delivery order."""
@@ -880,15 +976,18 @@ class StateStore:
                           active_ids: set[str] | None = None,
                           allowed_delivery_ids: set[str] | None = None) -> int:
         """Retire unsafe backlog without dispatching it, including unknown sends."""
-        count = 0
+        allowed = allowed_delivery_ids or set()
         with self._db:
-            for item in self.deliveries():
-                if ((before is not None and item["created_at"] < before and item["status"] == "pending")
-                        or (active_ids is not None and item["session_id"] not in active_ids
-                            and item["id"] not in (allowed_delivery_ids or set()))):
-                    self._db.execute("UPDATE delivery_items SET status='cancelled' WHERE id=?", (item["id"],))
-                    count += 1
-        return count
+            rows = self._db.execute(
+                "SELECT id,session_id,created_at,status FROM delivery_items "
+                "WHERE status NOT IN ('sent','cancelled')"
+            )
+            cancelled = [(key,) for key, sid, created, status in rows
+                         if (before is not None and created < before and status == "pending")
+                         or (active_ids is not None and sid not in active_ids and key not in allowed)]
+            if cancelled:
+                self._db.executemany("UPDATE delivery_items SET status='cancelled' WHERE id=?", cancelled)
+        return len(cancelled)
 
     def recover_deliveries(self) -> None:
         # A process may die between dispatch and recording its receipt.
@@ -918,6 +1017,24 @@ class StateStore:
     def mark_record_seen(self, session_id: str, record_id: str) -> None:
         self._db.execute("INSERT OR IGNORE INTO delivery_records VALUES(?,?)", (session_id, record_id))
         self._db.commit()
+
+    def consume_stop_fallback(self, session: str, event_id: str, remaining: list[dict],
+                              records: list[str]) -> bool:
+        """Link the transcript identities to the queued Stop before retiring its match."""
+        row = self._db.execute(
+            "SELECT id FROM delivery_items WHERE session_id=? AND source_key=? AND status!='cancelled'",
+            (session, "hook:" + event_id)).fetchone()
+        if row is None:
+            return False
+        with self._db:
+            self._db.executemany(
+                "INSERT OR IGNORE INTO stop_reply_claims VALUES(?,?,?)",
+                ((session, record, row[0]) for record in records))
+            self._db.executemany("INSERT OR IGNORE INTO delivery_records VALUES(?,?)",
+                                 ((session, record) for record in records))
+            self._db.execute("UPDATE settings SET value=? WHERE key=?",
+                             (json.dumps(remaining), "stop_fallbacks:" + session))
+        return True
 
     def mark_records_seen(self, session_id: str, record_ids) -> None:
         """Batch bootstrap identities; safe to run in a worker thread."""
@@ -1939,12 +2056,13 @@ class StateStore:
             (session_id, delivery_id),
         ).fetchone() is not None
 
-    def queued_attachment_sessions(self) -> list[str]:
-        """Sessions holding a send Claude Code queued: only a pass can settle it."""
+    def queued_attachment_sessions(self, *, startup: bool = False) -> list[str]:
+        """Scan every interrupted send once, then only those still awaiting evidence."""
         return [row[0] for row in self._db.execute(
             "SELECT DISTINCT q.session_id FROM attachment_queue q JOIN attachment_deliveries d "
             "ON d.id=q.delivery_id WHERE q.status='uncertain' AND q.removed=0 AND d.status='uncertain' "
-            "AND substr(COALESCE(d.last_error,''),1,?)=?", (len(QUEUED_REASON), QUEUED_REASON))]
+            "AND (? OR d.sent_at>=? OR substr(COALESCE(d.last_error,''),1,?)=?)",
+            (startup, time.time() - LATE_ACK_SECONDS, len(QUEUED_REASON), QUEUED_REASON))]
 
     def pending_attachment_sessions(self) -> list[str]:
         return [row[0] for row in self._db.execute(
@@ -2041,20 +2159,17 @@ class StateStore:
                 due = min(row[1] + 0.3, row[2] + 1.0) if row[0] and item["kind"] != "text" else current
                 deadlines.append(max(current, due))
         elif item and item["status"] == "uncertain" and item["delivery_id"]:
-            # Only a send Claude Code queued settles by itself (its hook row
-            # comes at the next tool boundary). Nothing else wakes a session
-            # whose head is uncertain, so look for that row a while; any other
-            # unknown outcome waits for the owner's decision, as before.
+            # A late hook can resolve even a lone interrupted insertion.
             sent = self._db.execute(
                 "SELECT COALESCE(sent_at,created_at),last_error FROM attachment_deliveries "
                 "WHERE id=? AND status='uncertain'", (item["delivery_id"],)).fetchone()
             # The pass that sees the window over turns it into a card itself.
-            if sent and str(sent[1] or "").startswith(QUEUED_REASON):
+            if sent and (str(sent[1] or "").startswith(QUEUED_REASON) or sent[0] + LATE_ACK_SECONDS >= current):
                 deadlines.append(current + 5.0)
         return min(deadlines) if deadlines else None
 
-    def expire_queued_delivery(self, delivery_id: str, reason: str) -> None:
-        """A queued send whose hook never came becomes an ordinary unknown outcome."""
+    def set_uncertain_reason(self, delivery_id: str, reason: str) -> None:
+        """Restore a durable queue hint or expire it into an owner decision."""
         with self._db:
             self._db.execute("UPDATE attachment_deliveries SET last_error=? WHERE id=? AND status='uncertain'",
                              (reason, delivery_id))
@@ -2080,13 +2195,16 @@ class StateStore:
         current = time.time() if now is None else now
         with self._db:
             self._db.execute(
-                "UPDATE attachment_queue SET download_attempts=download_attempts+1,next_download_at=? WHERE id=?",
-                (current + 0.5, item_id),
+                "UPDATE attachment_queue SET download_attempts=download_attempts+1,next_download_at=?,"
+                "voice_retry_started=CASE WHEN kind='text' AND file_id IS NOT NULL "
+                "THEN COALESCE(voice_retry_started,?) END WHERE id=?",
+                (current + 0.5, current, item_id),
             )
 
     def finish_attachment_download(
         self, item_id: int, error: str | None = None, *, now: float | None = None,
         retry_after: float = 0, permanent: bool = False, caption: str | None = None,
+        transcript_path: str | None = None,
     ) -> None:
         current = time.time() if now is None else now
         with self._db:
@@ -2095,14 +2213,15 @@ class StateStore:
                 return
             if error is None:
                 self._db.execute(
-                    "UPDATE attachment_queue SET caption=COALESCE(?,caption),download_status='ready',last_error=NULL,same_error_attempts=0,"
+                    "UPDATE attachment_queue SET caption=COALESCE(?,caption),path=COALESCE(?,path),voice_retry_started=NULL,"
+                    "download_status='ready',last_error=NULL,same_error_attempts=0,"
                     "status=CASE WHEN inbox_only=1 AND question_route IS NULL THEN 'stored' ELSE 'pending' END,"
                     "completed_at=CASE WHEN inbox_only=1 AND question_route IS NULL THEN ? ELSE completed_at END WHERE id=?",
-                    (caption, current, item_id),
+                    (caption, transcript_path, current, item_id),
                 )
             elif permanent:
                 self._db.execute(
-                    "UPDATE attachment_queue SET status='failed',last_error=? WHERE id=? AND status IN ('pending','blocked') AND removed=0",
+                    "UPDATE attachment_queue SET status='failed',voice_retry_started=NULL,last_error=? WHERE id=? AND status IN ('pending','blocked') AND removed=0",
                     (error, item_id),
                 )
             else:
@@ -2136,6 +2255,16 @@ class StateStore:
             args.append(session_id)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         return self._attachment_rows("SELECT * FROM attachment_queue" + where + " ORDER BY queue_order,id", tuple(args))
+
+    def attachment_summary_items(self) -> list[dict]:
+        """Only live FIFO heads and problems can affect a summary."""
+        return self._attachment_rows(
+            "SELECT * FROM attachment_queue INDEXED BY attachment_queue_waiting_idx "
+            "WHERE status IN ('pending','blocked','inserting','uncertain') AND removed=0 "
+            "UNION ALL SELECT * FROM attachment_queue INDEXED BY attachment_queue_failed_idx "
+            "WHERE status='failed' AND removed=0 AND delivery_id IS NOT NULL "
+            "ORDER BY queue_order,id",
+        )
 
     def attachment_batches(self, pending_only: bool = False, *, dirty_only: bool = False) -> list[dict]:
         clauses = []
@@ -2311,7 +2440,7 @@ class StateStore:
                 break
             part = _attachment_prompt(item)
             addition = len(part.encode("utf-8")) + (2 if parts else 0)
-            if not parts and addition > 64 * 1024:
+            if not parts and addition > ATTACHMENT_PROMPT_BYTES:
                 with self._db:
                     self._db.execute(
                         "UPDATE attachment_queue SET status='failed',last_error=? WHERE id=? AND status IN ('pending','blocked') AND removed=0",
@@ -2322,7 +2451,7 @@ class StateStore:
                         (item["batch_id"],),
                     )
                 return self.prepare_attachment_delivery(session_id, now=current, force=force)
-            if parts and size + addition > 64 * 1024:
+            if parts and size + addition > ATTACHMENT_PROMPT_BYTES:
                 break
             chosen.append(item["id"])
             parts.append(part)
@@ -2450,6 +2579,11 @@ class StateStore:
             (batch_id, len(QUEUED_REASON), QUEUED_REASON),
         )
 
+    def attachment_recipient(self, delivery_id: str) -> str:
+        row = self._db.execute("SELECT session_id FROM attachment_deliveries WHERE id=?",
+                               (delivery_id,)).fetchone()
+        return row[0] if row else ""
+
     def uncertain_session_deliveries(self, session_id: str) -> list[dict]:
         return self._attachment_rows(
             "SELECT d.* FROM attachment_deliveries d WHERE d.session_id=? AND d.status='uncertain' "
@@ -2462,6 +2596,11 @@ class StateStore:
         if choice not in {"resend", "delivered", "remove"}:
             return None
         with self._db:
+            if choice == "resend" and self._db.execute(
+                "SELECT 1 FROM attachment_deliveries WHERE id=? AND substr(last_error,1,?)=?",
+                (delivery_id, len(QUEUED_REASON), QUEUED_REASON),
+            ).fetchone():
+                return None
             claimed = self._db.execute(
                 "UPDATE attachment_deliveries SET status=? WHERE id=? AND status='uncertain' "
                 "AND EXISTS (SELECT 1 FROM attachment_queue WHERE delivery_id=? "
@@ -2511,15 +2650,23 @@ class StateStore:
             )
             return str(delivery["session_id"])
 
-    def retry_attachments(self, session_id: str) -> None:
+    def retry_attachments(self, session_id: str, *, failed_ids: tuple[int, ...] | None = ()) -> None:
+        """None denotes a legacy session-wide button. An empty snapshot revives nothing."""
         with self._db:
+            if failed_ids is None:
+                failed_ids = tuple(row[0] for row in self._db.execute(
+                    "SELECT id FROM attachment_queue WHERE session_id=? AND status='failed' AND removed=0",
+                    (session_id,)))
+            self._db.executemany(
+                "UPDATE attachment_queue SET status='pending',delivery_id=NULL,last_error=NULL,"
+                "same_error_attempts=0,download_attempts=0,voice_retry_started=NULL,completed_at=NULL "
+                "WHERE session_id=? AND id=? AND status='failed' AND removed=0 "
+                "AND (delivery_id IS NULL OR delivery_id IN (SELECT id FROM attachment_deliveries WHERE status='failed'))",
+                [(session_id, item_id) for item_id in failed_ids],
+            )
             self._db.execute("UPDATE attachment_deliveries SET next_attempt_at=0 WHERE session_id=? AND status='pending'", (session_id,))
-            self._db.execute("UPDATE attachment_queue SET delivery_id=NULL WHERE session_id=? AND status='failed' "
-                             "AND delivery_id IN (SELECT id FROM attachment_deliveries WHERE status='failed')", (session_id,))
-            self._db.execute("UPDATE attachment_queue SET next_download_at=0,status='pending',"
-                             "last_error=CASE WHEN status='failed' THEN NULL ELSE last_error END,"
-                             "same_error_attempts=CASE WHEN status='failed' THEN 0 ELSE same_error_attempts END "
-                             "WHERE session_id=? AND status IN ('pending','blocked','failed') AND removed=0", (session_id,))
+            self._db.execute("UPDATE attachment_queue SET next_download_at=0,status='pending' "
+                             "WHERE session_id=? AND status IN ('pending','blocked') AND removed=0", (session_id,))
             self._db.execute("UPDATE attachment_batches SET summary_legacy_quiet=0,summary_dirty=1,summary_revision=summary_revision+1 "
                              "WHERE session_id=?", (session_id,))
 
@@ -2587,10 +2734,15 @@ class StateStore:
                 "AND kind!='control' AND removed=0 ORDER BY queue_order,id", (old,),
             )
             maximum = self._db.execute("SELECT COALESCE(MAX(queue_order),0) FROM attachment_queue").fetchone()[0]
+            # A resume changes only the process, never the owner's intended
+            # destination (question, inbox, or prompt). Only an explicit
+            # forward can convert a held answer or file into a new prompt.
+            redirect = "" if follow else "inbox_only=0,question_route=NULL,reply_to_message_id=NULL,"
             for position, row in enumerate(rows, 1):
                 self._db.execute(
-                    "UPDATE attachment_queue SET session_id=?,queue_order=?,inbox_only=0,question_route=NULL,"
-                    "reply_to_message_id=NULL,status=CASE WHEN status IN ('failed','blocked') THEN 'pending' ELSE status END,"
+                    f"UPDATE attachment_queue SET session_id=?,queue_order=?,{redirect}"
+                    "delivery_id=CASE WHEN status='failed' THEN NULL ELSE delivery_id END,"
+                    "status=CASE WHEN status IN ('failed','blocked') THEN 'pending' ELSE status END,"
                     "last_error=CASE WHEN status='blocked' THEN NULL ELSE last_error END,"
                     "next_download_at=0 WHERE id=?",
                     (new, maximum + position, row["id"]),

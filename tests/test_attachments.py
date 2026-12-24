@@ -544,7 +544,6 @@ class DurableAttachmentTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.state.set_active_session("s-one")
 
     async def asyncTearDown(self):
-        await self.bridge._stop_voice_task()
         if hasattr(self.bridge, "_stop_attachment_tasks"):
             await self.bridge._stop_attachment_tasks()
         self.bridge.state.close()

@@ -27,7 +27,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .delivery import LATE_ACK_SECONDS
+from .delivery import LATE_ACK_SECONDS, QUEUED_REASON
 from .history import encoded_project_dir
 from .i18n import tr
 
@@ -138,10 +138,6 @@ class FastSender:
         self.state_root = Path(state_root)
         self.state_dir = self.state_root / "sessions"
         self.hook_path = Path(hook_path)
-        # Sends Claude Code queued: (session, delivery, digest, enter wall).
-        # Their hook rows come later and belong to them, not to a repeat.
-        self._queued: list[tuple[str, str, str, float]] = []
-        self._queued_lock = threading.Lock()
         self.tmux_timeout = tmux_timeout
         self.claude_projects = Path("~/.claude/projects").expanduser()
         self._hook: Any = None
@@ -256,86 +252,98 @@ class FastSender:
                 pass
             raise
 
-    ADOPT_SECONDS = 600
+    def _receipt(self, session_id: str, delivery_id: str) -> dict:
+        opened = []
+        try:
+            opened.append(self._pin(self.state_dir))
+            for name in ("deliveries", session_id):
+                opened.append(self._pin(name, dir_fd=opened[-1]))
+            fd = os.open(delivery_id + ".json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=opened[-1])
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                        or info.st_nlink != 1 or info.st_size > 1_048_576):
+                    return {}
+                data = json.load(stream)
+                return data if isinstance(data, dict) else {}
+        except (FileNotFoundError, ValueError):
+            return {}
+        finally:
+            for fd in reversed(opened):
+                os.close(fd)
 
-    def _claim_queued_rows(self, hook: Any, session_id: str) -> None:
-        """Give each queued send of ours the late hook row of its own text."""
-        now = time.time()
-        with self._queued_lock:
-            self._queued = [entry for entry in self._queued if now - entry[3] <= self.ADOPT_SECONDS]
-            pending = [entry for entry in self._queued if entry[0] == session_id]
-        if not pending:
-            return
-        with hook.prompt_journal(session_id) as (directory, rows):
-            claimed = False
-            for entry in pending:
-                for row in rows:
-                    if (row.get("claimed_by") in (None, "") and float(row.get("time") or 0) >= entry[3] - 0.5
-                            and entry[2] in (row.get("prompt_sha256"), row.get("content_sha256"))):
-                        row["claimed_by"] = entry[1]
-                        with self._queued_lock:
-                            if entry in self._queued:
-                                self._queued.remove(entry)
-                        claimed = True
-                        break
-            if claimed:
-                hook.save_prompt_journal(directory, rows)
-
-    def _adopt_earlier_acceptance(self, hook: Any, session_id: str, delivery_id: str,
-                                  digest: str) -> int | None:
-        """Claim a recent unowned journal row with this exact text, if any.
-
-        18.11 a paste was accepted while its attempt reported nothing, and
-        the retry pasted the same message again. A row no delivery has
-        claimed, with our exact digest, minutes old, is that lost success.
-        """
-        now = time.time()
-        with hook.prompt_journal(session_id) as (directory, rows):
-            for row in reversed(rows):
-                if now - float(row.get("time") or 0) > self.ADOPT_SECONDS:
-                    break
-                if (row.get("claimed_by") in (None, "")
-                        and digest in (row.get("prompt_sha256"), row.get("content_sha256"))):
-                    row["claimed_by"] = delivery_id
-                    hook.save_prompt_journal(directory, rows)
-                    return int(row["seq"])
-        return None
-
-    LATE_SECONDS = LATE_ACK_SECONDS
+    def _session_uuid(self, session_id: str) -> str:
+        try:
+            info = json.loads((self.state_dir / f"{session_id}.json").read_text())
+            value = info.get("claude_session_id")
+            return value if isinstance(value, str) and SESSION_SAFE.fullmatch(value) else ""
+        except (OSError, ValueError, AttributeError):
+            return ""
 
     def adopt_late(self, session_id: str, delivery_id: str, text: str, since: float) -> int | None:
-        """Claim the hook row of a send whose acknowledgment came late.
-
-        21.11 a paste made during /compact was queued by Claude Code and
-        submitted two minutes later, after the acknowledgment window: the
-        row stayed unclaimed and the queue waited on the owner's card.
-        """
-        if not SESSION_ID.match(session_id) or not DELIVERY_ID.match(delivery_id):
+        """Replay only this attempt. A matching manual prompt is not a receipt."""
+        if not SESSION_ID.fullmatch(session_id) or not DELIVERY_ID.fullmatch(delivery_id):
+            return None
+        receipt = self._receipt(session_id, delivery_id)
+        if (receipt.get("session_id") != session_id or receipt.get("delivery_id") != delivery_id
+                or receipt.get("payload_sha256") != hashlib.sha256(text.encode()).hexdigest()
+                or receipt.get("adopted") or receipt.get("enter_attempted") is False):
+            return None
+        base = receipt.get("prompt_base")
+        if type(base) is not int or base < 0:
+            return None
+        seq = receipt.get("ack_seq")
+        if (receipt.get("accepted") is True and receipt.get("phase") == "accepted"
+                and receipt.get("ack_source") == "UserPromptSubmit"
+                and type(seq) is int and seq > base):
+            # The bounded journal can already have rotated past this proof.
+            return seq
+        window = receipt.get("prompt_window")
+        if (not isinstance(window, dict) or receipt.get("phase") not in ("pasting", "accepted")
+                or type(window.get("enter_mono")) is not int
+                or type(window.get("enter_wall")) not in (float, int)):
             return None
         hook = self.hook()
         digest = hook.prompt_digest(text.replace("\r", "\n"))
+        if digest != receipt.get("prompt_sha256"):
+            return None
+        start, wall = window["enter_mono"], window["enter_wall"]
+        if not hook.prompt_in_window({"monotonic_ns": start}, window):
+            return None
+        expected = receipt.get("claude_session_id")
+        # starling send writes both lower bounds together in enter-window and has
+        # no separate enter_attempted flag. Its receipt and hook journal are
+        # already scoped to the same original starling session, even after /resume.
+        shell_without_uuid = (expected == "" and "enter_attempted" not in receipt
+                              and window["paste_mono"] == start)
         with hook.prompt_journal(session_id) as (directory, rows):
             for row in rows:
-                observed = float(row.get("time") or 0)
-                if not since - 5 <= observed <= since + self.LATE_SECONDS:
+                observed = row.get("monotonic_ns")
+                if (row["seq"] <= base or row.get("claimed_by") not in (None, delivery_id)
+                        or digest not in (row["prompt_sha256"], row.get("content_sha256"))
+                        or type(observed) is not int or not 0 < start <= observed
+                        or observed - start > LATE_ACK_SECONDS * 1_000_000_000
+                        or not wall <= float(row.get("time") or 0) <= wall + LATE_ACK_SECONDS):
                     continue
-                if row.get("claimed_by") == delivery_id:
-                    return int(row["seq"])
-                if (row.get("claimed_by") in (None, "")
-                        and digest in (row.get("prompt_sha256"), row.get("content_sha256"))):
+                # An already claimed row is durable proof even if the process
+                # crashed before committing its receipt. Never infer an old
+                # paste's generation from the session at recovery time.
+                if not row.get("claimed_by"):
+                    observed_id = row["claude_session_id"]
+                    if not observed_id or (observed_id != expected and not shell_without_uuid):
+                        continue
                     row["claimed_by"] = delivery_id
                     hook.save_prompt_journal(directory, rows)
-                    return int(row["seq"])
+                else:
+                    os.fsync(directory)
+                return row["seq"]
+        if receipt.get("queue_hint") and time.time() <= since + LATE_ACK_SECONDS:
+            raise Unproven(QUEUED_REASON)
         return None
 
-    def _claude_queued(self, session_id: str, since: float, until: float) -> bool:
-        """Claude Code recorded an "enqueue" in its transcript during our Enter.
-
-        A busy Claude queues the paste and submits it at the next tool
-        boundary, so UserPromptSubmit fires after our window. Its transcript
-        says so the moment it happens; nothing else would explain an enqueue
-        in this one-session window, where the bridge pastes alone.
-        """
+    def _claude_queued(self, session_id: str, since: float, until: float, digest: str) -> bool:
+        """A correlated enqueue can delay a decision card, never prove submission."""
         try:
             info = json.loads((self.state_dir / f"{session_id}.json").read_text())
             claude_id = info.get("claude_session_id")
@@ -361,7 +369,15 @@ class FastSender:
                 wall = datetime.fromisoformat(stamp).timestamp()
             except (ValueError, KeyError, TypeError, AttributeError):
                 continue
-            if record.get("operation") == "enqueue" and since - 0.5 <= wall <= until:
+            content = record.get("content")
+            if (record.get("type") != "queue-operation" or record.get("operation") != "enqueue"
+                    or record.get("sessionId", claude_id) != claude_id or not since - .001 <= wall <= until
+                    or not isinstance(content, str)):
+                continue
+            hook = self.hook()
+            wrapper = getattr(hook, "PROMPT_WRAPPER", None)
+            wrapped = wrapper.fullmatch(content) if wrapper else None
+            if hook.prompt_digest(content) == digest or (wrapped and hook.prompt_digest(wrapped.group(2)) == digest):
                 return True
         return False
 
@@ -447,35 +463,21 @@ class FastSender:
             raise NotSent(tr('transport.tmux_unavailable', error=error)) from None
         try:
             digest = hook.prompt_digest(text.replace("\r", "\n"))
-            self._claim_queued_rows(hook, session_id)
-            earlier = self._adopt_earlier_acceptance(hook, session_id, delivery_id, digest)
-            base = hook.prompt_journal_base(session_id)
+            with hook.prompt_journal(session_id) as (_, rows):
+                base = rows[-1]["seq"] if rows else 0
+                previous_uuid = rows[-1]["claude_session_id"] if rows else ""
+            claude_id = self._session_uuid(session_id) or previous_uuid
         except Exception:
             raise NotSent(tr('transport.journal_unavailable')) from None
-        if earlier is not None:
-            # Claude already received this exact text and nobody owns that
-            # record: an earlier attempt of ours pasted it. Never paste twice.
-            receipt = {"session_id": session_id, "delivery_id": delivery_id,
-                       "payload_sha256": hashlib.sha256(payload).hexdigest(), "phase": "accepted",
-                       "accepted": True, "pre_marker": {}, "post_marker": {}, "prompt_base": earlier - 1,
-                       "prompt_sha256": digest, "claude_session_id": "",
-                       "ack_source": "UserPromptSubmit", "ack_seq": earlier, "adopted": True}
-            self._persist(receipts, receipt_name, receipt)
-            return receipt, {"total": time.monotonic() - started, "prepare": 0.0, "render": 0.0,
-                             "ack": 0.0, "extra_enters": 0.0}
-
         payload_name = ".send." + secrets.token_hex(8)
         buffer = f"kzc-{session_id}-{os.getpid()}-{secrets.token_hex(4)}"
         marker = {"session_id": session_id, "operation": buffer,
                   "payload": str(self.state_dir / payload_name), "delivery_id": delivery_id,
                   "pane_id": pane, "pasting": False, "chip_owned": False}
-        wall, mono = time.time(), time.monotonic_ns()
-        window_proof = {"paste_wall": wall, "paste_mono": mono, "enter_wall": wall, "enter_mono": mono,
-                        "until_wall": wall + ACCEPT_NS / 1e9, "until_mono": mono + ACCEPT_NS}
         receipt = {"session_id": session_id, "delivery_id": delivery_id,
                    "payload_sha256": hashlib.sha256(payload).hexdigest(), "phase": "pasting",
-                   "accepted": False, "pre_marker": {}, "post_marker": None, "prompt_base": base,
-                   "prompt_sha256": digest, "claude_session_id": "", "prompt_window": window_proof}
+                   "accepted": False, "enter_attempted": False, "pre_marker": {}, "post_marker": None, "prompt_base": base,
+                   "prompt_sha256": digest, "claude_session_id": claude_id}
 
         def release() -> None:
             """Give the untouched pane back; used only while nothing was pasted."""
@@ -573,11 +575,11 @@ class FastSender:
                 time.sleep(0.02)
             pasted = time.monotonic()
             self.before_enter()
-            # The acceptance window opens here, as in starling: preparation time
-            # must not be taken out of the hook's twelve seconds.
+            # Open both lower bounds just before Enter, as in starling.
             wall, mono = time.time(), time.monotonic_ns()
-            window_proof.update(enter_wall=wall, enter_mono=mono,
+            window_proof = dict(paste_wall=wall, paste_mono=mono, enter_wall=wall, enter_mono=mono,
                                 until_wall=wall + ACCEPT_NS / 1e9, until_mono=mono + ACCEPT_NS)
+            receipt.update(prompt_window=window_proof, enter_attempted=True)
             self._persist(receipts, receipt_name, receipt)
             enter()
         except (OSError, subprocess.TimeoutExpired) as error:
@@ -602,7 +604,7 @@ class FastSender:
             if current != seen:
                 seen = current
                 try:
-                    ack = hook.claim_prompt(session_id, delivery_id, base, "", digest, window_proof)
+                    ack = hook.claim_prompt(session_id, delivery_id, base, receipt["claude_session_id"], digest, window_proof)
                 except Exception:
                     # Failed evidence never justifies another key.
                     ack, allow_enters, seen = {}, False, object()
@@ -630,12 +632,15 @@ class FastSender:
                 next_look = time.monotonic() + pause
             time.sleep(0.015)
         if not ack:
-            if not self._claude_queued(session_id, window_proof["enter_wall"], window_proof["until_wall"]):
-                raise Unproven(tr('bridge.queue.no_ack'))
-            # "Queued" on screen: sent. When Claude takes it is up to Claude.
-            ack = {"ack_source": "queue-operation"}
-            with self._queued_lock:
-                self._queued.append((session_id, delivery_id, digest, window_proof["enter_wall"]))
+            # A first prompt may create the session metadata during Enter.
+            if not receipt["claude_session_id"] and (started_uuid := self._session_uuid(session_id)):
+                receipt["claude_session_id"] = started_uuid
+                self._persist(receipts, receipt_name, receipt)
+            if self._claude_queued(session_id, window_proof["enter_wall"], window_proof["until_wall"], digest):
+                receipt["queue_hint"] = True
+                self._persist(receipts, receipt_name, receipt)
+                raise Unproven(QUEUED_REASON)
+            raise Unproven(tr('bridge.queue.no_ack'))
         acknowledged = time.monotonic()
         receipt.update(ack, phase="accepted", accepted=True, post_marker={})
         self._persist(receipts, receipt_name, receipt)

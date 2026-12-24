@@ -135,6 +135,7 @@ RU = {
     "session_history_named": "• {date} · {title} — {summary}",
     "session_history_row": "• {date} — {title}",
     "session_history_button": "{icon}{date} · {title}",
+    "voice_transcript_file": "Полная расшифровка голосового сообщения в файле {path}.",
     "voice_transcript": "🎤 {transcript}"
 }
 
@@ -273,5 +274,6 @@ EN = {
     "session_history_named": "• {date} · {title} — {summary}",
     "session_history_row": "• {date} — {title}",
     "session_history_button": "{icon}{date} · {title}",
+    "voice_transcript_file": "The full voice message transcript is in {path}.",
     "voice_transcript": "🎤 {transcript}"
 }

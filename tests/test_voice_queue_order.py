@@ -24,7 +24,6 @@ class VoiceQueueOrderTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.whisper.transcribe = AsyncMock(return_value="first voice")
 
     async def asyncTearDown(self):
-        await self.bridge._stop_voice_task()
         await self.bridge._stop_attachment_tasks()
 
     def voice_update(self, number=1, **kwargs):
@@ -107,6 +106,62 @@ class VoiceQueueOrderTests(unittest.IsolatedAsyncioTestCase):
                     for event in release.values():
                         event.set()
                     await asyncio.gather(*workers.values())
+
+    async def test_long_voice_delivers_complete_utf8_file_in_place(self):
+        transcript = "Я" * 32769
+        self.bridge.whisper.transcribe = AsyncMock(return_value=transcript)
+        await self.bridge.voice(self.voice_update(), self.application)
+        audio = Path(self.items()[0]["path"])
+        await self.text(2, "после")
+        await self.drain()
+        row = self.items()[0]
+        path = Path(row["path"])
+        self.assertEqual(row["status"], "delivered")
+        self.assertFalse(audio.exists())
+        self.assertEqual(path.parent, self.config.inbox_dir)
+        self.assertEqual(path.read_text(encoding="utf-8"), transcript)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertIn(str(path), self.starling.calls[0][1])
+        self.assertTrue(self.starling.calls[0][1].endswith("после"))
+        self.assertLess(len(self.starling.calls[0][1].encode()), 65536)
+
+    async def test_resume_preserves_closed_answer_and_inbox_destination(self):
+        state = self.bridge.state
+        question = {"event_id": "ask", "session_id": "s-one", "index": 0,
+                    "questions": [{"question": "Proceed?"}], "expires_at": time.time() + 300}
+        state.set_pending_question(question)
+        await self.bridge.voice(self.voice_update(), self.application)
+        original = self.items()[0]["question_route"]
+        self.assertIsNotNone(original)
+        state.clear_pending_question("ask")
+        state.claim_attachment(2, "s-one", str(self.config.inbox_dir / "upload"), "file", "",
+                               2, file_id="file-2", inbox_only=True)
+        state.reassign_attachments("s-one", "s-two", follow=True)
+        await self.drain()
+        with patch("starling.bot.time.time", return_value=time.time() + 2):
+            await self.bridge._deliver_question_inputs(self.bot, "s-two")
+        answer, stored = self.items()
+        self.assertEqual(answer["question_route"], original)
+        self.assertEqual(answer["caption"], "first voice")
+        self.assertEqual(answer["status"], "failed")
+        self.assertEqual(stored["status"], "stored")
+        self.assertTrue(Path(stored["path"]).is_file())
+        self.assertFalse(self.starling.calls)
+
+    async def test_restart_does_not_extend_voice_retry_window(self):
+        from starling.voice import TemporaryTranscriptionError
+        await self.bridge.voice(self.voice_update(), self.application)
+        self.bridge.whisper.transcribe = AsyncMock(side_effect=TemporaryTranscriptionError("down"))
+        for _ in range(2):
+            await self.bridge._download_attachment(self.bot, self.items()[0])
+        started = self.items()[0]["voice_retry_started"]
+        self.bridge.state.close()
+        self.bridge = Bridge(self.config)
+        self.bridge._schedule_attachment_queue = Mock()
+        self.bridge.whisper.transcribe = AsyncMock(side_effect=TemporaryTranscriptionError("down"))
+        with patch("starling.bot.time.time", return_value=started + 181):
+            await self.bridge._download_attachment(self.bot, self.items()[0])
+        self.assertEqual(self.items()[0]["status"], "failed")
 
     async def test_restart_during_recognition_retries_at_original_position(self):
         entered, release = self.gated_recognition(1)
@@ -463,7 +518,7 @@ class VoiceQueueOrderTests(unittest.IsolatedAsyncioTestCase):
         with patch("starling.bot.time.time", return_value=time.time() + 181):
             await self.bridge._download_attachment(self.bot, row)
         self.assertEqual(self.bridge.state.attachment_for_message(1)["status"], "failed")
-        self.assertFalse(self.bridge.voice_retry_started)
+        self.assertIsNone(self.bridge.state.attachment_for_message(1)["voice_retry_started"])
         await self.drain()
         self.assertEqual(self.starling.calls[-1][1], "later text")
 

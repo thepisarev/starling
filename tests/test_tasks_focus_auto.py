@@ -47,6 +47,32 @@ class TasksFocusAutoTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.focus.await_count, 2)
         self.bridge._schedule_attachment_queue.assert_called()
 
+    async def test_only_legacy_retry_revives_all_failed_in_session(self):
+        state = self.bridge.state
+        for number, sid in enumerate(("s-one", "s-two"), 1):
+            row = state.claim_attachment(number, sid, "file", "file", "", number,
+                                         kind="text", file_id=f"file-{number}")
+            state.finish_attachment_download(row["id"], "down", permanent=True)
+        for payload, expected in (({"item_ids": []}, "failed"), ({}, "pending")):
+            await self.bridge._attachment_action(self.update(10), "attachment_retry",
+                                                 {"session_id": "s-one", **payload})
+            self.assertEqual([r["status"] for r in self.items()], [expected, "failed"])
+
+    async def test_focus_preserves_failed_rows_and_download_backoff(self):
+        state = self.bridge.state
+        for number in range(1, 4):
+            row = state.claim_attachment(number, "s-one", "voice.ogg", "voice", "", number,
+                                         kind="text", file_id=f"voice-{number}")
+            state.finish_attachment_download(row["id"], "down", retry_after=300, permanent=number < 3)
+        first, second, pending = self.items()
+        self.assertFalse(await self.settle(None))
+        self.assertEqual(self.items(), [first, second, pending])
+        self.assertFalse(self.bridge._schedule_attachment_queue.call_args.kwargs.get("force"))
+        state.retry_attachments("s-one")  # Automatic wakeup
+        self.assertEqual(self.items()[:2], [first, second])
+        state.retry_attachments("s-one", failed_ids=(first["id"],))
+        self.assertEqual([item["status"] for item in self.items()], ["pending", "failed", "pending"])
+
     async def test_failed_return_and_long_wait_bring_the_card(self):
         await self.waiting()
         self.focus.side_effect = StarlingError("no composer")

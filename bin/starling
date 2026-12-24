@@ -23,8 +23,10 @@ machine_attach_file="$global_attach_file${starling_machine:+@$starling_machine}"
 last_attach_file="$global_attach_file${starling_client:+.$starling_client}"
 runner="$HOME/.local/libexec/kzc-session-run"
 host_file="$HOME/.local/libexec/kzc-host.sh"
-if [[ -f "$(dirname "$starling_source")/kzc-host.sh" ]]; then
-    host_file="$(dirname "$starling_source")/kzc-host.sh"
+starling_source_dir=${starling_source%/*}
+[[ "$starling_source_dir" != "$starling_source" ]] || starling_source_dir=.
+if [[ -f "$starling_source_dir/kzc-host.sh" ]]; then
+    host_file="$starling_source_dir/kzc-host.sh"
 fi
 if [[ -f "$host_file" ]]; then
     source "$host_file"
@@ -467,6 +469,10 @@ if running or mode == "info":
             continue
         live_stamps[sid] = stamp
         live[sid] = {key: data[key] for key in fields if data.get(key) is not None}
+        # Claude 2.1.345 fills "name" with its own AI summary of the chat
+        # (nameSource "auto"); only a chosen name may replace the session title.
+        if data.get("nameSource") == "auto":
+            live[sid].pop("name", None)
         live[sid]["transcript"] = ""
 
 # Scan each project directory at most once, never descend into copied trees.
@@ -1415,14 +1421,15 @@ cmd_send() {
                 return 65
             }
             receipt_phase=$(jq -r 'if .phase then .phase elif .accepted then "accepted" else "legacy-uncertain" end' "$receipt")
-            if [[ "$receipt_phase" == accepted ]]; then
+            if [[ "$receipt_phase" == accepted ]] &&
+                    jq -e '.ack_source!="queue-operation" and .adopted!=true' "$receipt" >/dev/null; then
                 cat "$receipt"
                 return 0
             fi
             if [[ "$receipt_phase" != prepared ]]; then
                 # A crashed insertion is recovered only by its saved journal
                 # boundary and exact hook evidence, never by session activity.
-                if jq -e '(.prompt_base|type=="number") and (.prompt_sha256|type=="string") and (.prompt_window|type=="object")' "$receipt" >/dev/null; then
+                if jq -e '(.enter_attempted != false) and (.prompt_base|type=="number") and (.prompt_sha256|type=="string") and (.prompt_window|type=="object")' "$receipt" >/dev/null; then
                     ack=$(KZC_STATE_DIR="$state_root" prompt_hook_query "$prompt_hook" --prompt-ack "$id" "$delivery_id" \
                         "$(jq -r '.prompt_base' "$receipt")" "$(jq -r '.claude_session_id' "$receipt")" \
                         "$(jq -r '.prompt_sha256' "$receipt")" "$(jq -c '.prompt_window' "$receipt")") || ack='{}'
@@ -1514,6 +1521,8 @@ cmd_send() {
             echo 'KZC_NOT_SENT: insufficient send deadline before paste; prompt was not sent' >&2
             return 75
         }
+        # Pin late acknowledgments to this Claude session before pasting.
+        claude_id=$(jq -r '.claude_session_id // empty' "$state_dir/$id.json" 2>/dev/null) || claude_id=""
         receipt_json=$(jq -c --argjson base "$prompt_base" --arg digest "$prompt_hash" --arg claude "$claude_id" \
             '.phase="pasting" | .prompt_base=$base | .prompt_sha256=$digest | .claude_session_id=$claude' "$receipt")
         persist_delivery_receipt "$receipt" "$receipt_json" || {
@@ -2174,15 +2183,21 @@ cmd_question_popup() {
     id=$(resolve_id "${*:1:$target_count}")
     require_live_tmux "$id"
     socket=$(socket_path "$id")
-    client=$(tmux -S "$socket" list-clients -F '#{client_name}' 2>/dev/null | head -n 1 || true)
+    client=$(tmux -S "$socket" list-clients -F '#{client_name}' 2>/dev/null || true)
+    client=${client%%$'\n'*}
     [[ -n "$client" ]] || { echo "NO_CLIENT"; return 3; }
 
     data_dir=${KZC_TELEGRAM_DATA_DIR:-$HOME/.local/share/starling-telegram}
     question="$data_dir/questions/$event_id.json"
     marker="$data_dir/popups/$event_id.lock"
     [[ -f "$question" && ! -L "$question" ]] || { echo "Question payload is unavailable" >&2; return 4; }
-    mkdir -p "$data_dir/popups"
-    chmod 700 "$data_dir/popups"
+    # A fresh directory already has the requested mode. Keep enforcing
+    # it for existing installations without a second process on first use.
+    if [[ -d "$data_dir/popups" ]]; then
+        chmod 700 "$data_dir/popups"
+    else
+        mkdir -p -m 700 "$data_dir/popups"
+    fi
     if [[ -f "$marker" ]]; then
         marker_mtime=$(stat -c %Y "$marker" 2>/dev/null || echo 0)
         if [[ "$marker_mtime" =~ ^[0-9]+$ ]] && (( $(date +%s) - marker_mtime > 620 )); then
@@ -2193,7 +2208,6 @@ cmd_question_popup() {
         echo "ALREADY_SHOWN"
         return 0
     fi
-    chmod 600 "$marker"
     helper=${KZC_QUESTION_HELPER:-$data_dir/app/starling-question-tmux}
     python=${KZC_QUESTION_PYTHON:-$data_dir/venv/bin/python}
     [[ -x "$helper" && -x "$python" ]] || {
@@ -2208,12 +2222,16 @@ cmd_question_popup() {
     # double-fork launcher detaches it completely, so no inherited pipe keeps
     # starling/StarlingClient waiting. The helper owns normal marker cleanup; an async
     # tmux launch failure removes the marker as well.
-    "$python" -c '
-import os, subprocess, sys
+    # The launcher only uses the standard library. Avoid loading the
+    # environment twice on the critical path to an interactive question.
+    "$python" -S -c '
+import os, sys
+os.chmod(sys.argv[1], 0o600)
 pid = os.fork()
 if pid:
-    raise SystemExit(0)
+    os._exit(0)
 os.setsid()
+import subprocess
 code = subprocess.call(sys.argv[2:], stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 if code:
@@ -2547,19 +2565,17 @@ def visible_lines(text):
     return lines
 
 
-def stable_text(text):
-    text = token_count.sub("", duration.sub("", text))
-    return re.sub(r"\d+(?:[.,]\d+)*", "", text).strip()
+def stable_screen_row(row):
+    text = row.strip()
+    if counter_row.fullmatch(text) or re.fullmatch(rf"{token_count.pattern}\s+tokens?", text, re.I):
+        return ""
+    return re.sub(rf"(, running )({duration.pattern})$", r"\1", text, flags=re.I)
 
 
-def fingerprint(question, labels, numbered, command="", *, stable=False):
+def fingerprint(question, labels, numbered, command=""):
     # Skip display counters without losing numeric targets in the question,
     # labels, or shell command used to guard the actual choice.
     question = "\n".join(row for row in question.splitlines() if not counter_row.fullmatch(row))
-    if stable:
-        question = stable_text(question)
-        labels = [stable_text(label) for label in labels]
-        command = stable_text(command)
     content = json.dumps([question, labels, numbered, command], ensure_ascii=False).encode()
     return hashlib.sha256(content).hexdigest()[:16]
 
@@ -2628,6 +2644,7 @@ question, options, numbered, command = read_menu(lines[-40:], registry_waiting)
 if not (options or registry_waiting):
     raise SystemExit(1)
 labels = [label for _, label, _ in options]
+dialog_hash = fingerprint(question, labels, numbered, command)
 result = {
     "class": "waiting",
     "hint": "registry" if registry_waiting else "screen",
@@ -2637,14 +2654,14 @@ result = {
                      **({"editable": True} if editable_label.match(label) else {}))
                 for n, (_, label, selected) in enumerate(options[:9], 1)],
     "numbered": numbered,
-    "fingerprint": fingerprint(question, labels, numbered, command, stable=True),
-    "choiceFingerprint": fingerprint(question, labels, numbered, command) if options else None,
+    "fingerprint": dialog_hash,
+    "choiceFingerprint": dialog_hash if options else None,
     "danger": any(danger_terms.search(text) for text in [question, command, *labels]),
 }
 if context == "inspect" and not options:
     screen = lines[-15:]
     result["waitingScreen"] = "\n".join(screen)
-    stable_screen = "\n".join(stable_text(row) for row in screen if not live_status.match(row))
+    stable_screen = "\n".join(stable_screen_row(row) for row in screen if not live_status.match(row))
     result["waitingScreenHash"] = hashlib.sha256(stable_screen.encode()).hexdigest()
 print(json.dumps(result, ensure_ascii=False))
 raise SystemExit(0 if options else 2)
@@ -3160,7 +3177,7 @@ cmd_key() {
         state=$(classify_tui_json "$id" "$snapshot" inspect) || return 69
         token=$(jq -r '
             if .class == "waiting" and (.options | length) == 0 and .waitingScreenHash then
-                "waiting:" + ((.waitingFor // "") | gsub("\\d+"; "")) + ":" + .waitingScreenHash
+                "waiting:" + (.waitingFor // "") + ":" + .waitingScreenHash
             else .class end
         ' <<<"$state") || return 69
         [[ "$token" != unreadable ]] || return 69
