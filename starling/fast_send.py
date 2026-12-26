@@ -30,6 +30,7 @@ from typing import Any
 from .delivery import LATE_ACK_SECONDS, QUEUED_REASON
 from .history import encoded_project_dir
 from .i18n import tr
+from .link import SUBMIT_KEYS, Link, LinkLost
 
 
 class NotSent(Exception):
@@ -118,6 +119,11 @@ def parse_input_text(raw: str, cursor_x: int, *, windowed: bool = False) -> str:
     ghost = (bool(value) and not value.startswith(CHIP) and cursor_x <= 2
              and bool(glyph_dims) and all(glyph_dims))
     return "" if ghost else value
+
+
+def linked_text(text: str) -> str:
+    """What the prompt box submits: one kind of line end, no outer blank space."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
 def is_workspace_trust(pane: str) -> bool:
@@ -281,6 +287,117 @@ class FastSender:
         except (OSError, ValueError, AttributeError):
             return ""
 
+    def _send_linked(self, link: Link, hook: Any, session_id: str, text: str, payload: bytes,
+                     delivery_id: str, socket: Path, receipts: int, receipt_name: str,
+                     started: float) -> tuple[dict, dict]:
+        """The mod inside Claude Code holds the text; this side only presses the key.
+
+        The receipt and the prompt journal are the same as for a paste, so a
+        crash at any point is settled by the existing recovery.
+        """
+        linked = linked_text(text)
+        try:
+            rows = self._tmux(socket, "list-panes", "-s", "-t", "main",
+                              "-F", "#{pane_id} #{pane_pid} #{pane_input_off}").splitlines()
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise NotSent(tr('transport.tmux_unavailable', error=error)) from None
+        # The key goes to the pane Claude Code runs in, whichever is active.
+        panes = [row.split()[0] for row in rows if re.fullmatch(r"%[0-9]+ [0-9]+ 0", row.strip())
+                 and link.runs_under(int(row.split()[1]))]
+        if len(panes) != 1:
+            raise NotSent(tr('transport.pane_changed'))
+        pane = panes[0]
+        try:
+            digest = hook.prompt_digest(linked)
+            with hook.prompt_journal(session_id) as (_, rows):
+                base = rows[-1]["seq"] if rows else 0
+        except Exception:
+            raise NotSent(tr('transport.journal_unavailable')) from None
+        receipt = {"session_id": session_id, "delivery_id": delivery_id, "transport": "link",
+                   "payload_sha256": hashlib.sha256(payload).hexdigest(), "phase": "pasting",
+                   "accepted": False, "enter_attempted": False, "pre_marker": {}, "post_marker": None,
+                   "prompt_base": base, "prompt_sha256": digest, "claude_session_id": link.conversation}
+
+        def refuse(answer: dict) -> NotSent:
+            """The mod proved that nothing entered: the delivery is unstarted again."""
+            os.unlink(receipt_name, dir_fd=receipts)
+            os.fsync(receipts)
+            link.forget(delivery_id)
+            reason = str(answer.get("reason") or answer.get("phase"))
+            return NotSent({
+                "draft": tr('transport.input_not_empty'), "dialog": tr('transport.input_unavailable'),
+                "conversation": tr('bridge.queue.session_changed'),
+            }.get(reason) or tr('transport.link_refused', reason=reason))
+
+        try:
+            self._persist(receipts, receipt_name, receipt)
+        except OSError as error:
+            raise NotSent(tr('transport.records_unwritable', error=error)) from None
+        try:
+            answer = link.request(delivery_id, "send", text=linked)
+        except (LinkLost, OSError) as error:
+            raise Unproven(tr('transport.enter_incomplete', error=error)) from None
+        if answer["phase"] in {"refused", "withdrawn"}:
+            raise refuse(answer)
+        if answer["phase"] != "filled":
+            raise Unproven(tr('transport.link_mixed'))
+        filled = time.monotonic()
+        self.before_enter()
+        wall, mono = time.time(), time.monotonic_ns()
+        window = dict(paste_wall=wall, paste_mono=mono, enter_wall=wall, enter_mono=mono,
+                      until_wall=wall + ACCEPT_NS / 1e9, until_mono=mono + ACCEPT_NS,
+                      conversation=link.conversation)
+        try:
+            receipt.update(prompt_window=window, enter_attempted=True)
+            self._persist(receipts, receipt_name, receipt)
+            self._tmux(socket, "send-keys", "-t", pane, *SUBMIT_KEYS)
+        except (OSError, subprocess.TimeoutExpired):
+            # The key may be lost; the mod takes the text back and says so.
+            pass
+        ack: dict = {}
+        submitted_at = None
+        while time.monotonic_ns() < window["until_mono"]:
+            answer = link.finish(delivery_id, 0)
+            try:
+                ack = hook.claim_prompt(session_id, delivery_id, base, link.conversation, digest, window)
+            except Exception:
+                ack = {}
+            if ack.get("ack_source") == "UserPromptSubmit" and type(ack.get("ack_seq")) is int:
+                break
+            ack = {}
+            if answer.get("phase") in {"withdrawn", "refused"}:
+                raise refuse(answer)
+            if answer.get("phase") == "submitted":
+                submitted_at = submitted_at or time.monotonic()
+                if time.monotonic() - submitted_at > 2:
+                    break
+            elif answer:
+                break
+            time.sleep(0.02)
+        if not ack:
+            if submitted_at is not None:
+                # Claude Code took the prompt; its hook reports when the turn does.
+                receipt["queue_hint"] = True
+                self._persist(receipts, receipt_name, receipt)
+                raise Unproven(QUEUED_REASON)
+            raise Unproven(tr('transport.link_mixed') if answer else tr('bridge.queue.no_ack'))
+        receipt.update(ack, phase="accepted", accepted=True, post_marker={})
+        self._persist(receipts, receipt_name, receipt)
+        link.forget(delivery_id)
+        finished = time.monotonic()
+        return receipt, {"total": finished - started, "prepare": filled - started, "render": 0.0,
+                         "ack": finished - filled, "extra_enters": 0.0}
+
+    def link(self, session_id: str) -> Link | None:
+        return Link.open(self.state_root, session_id)
+
+    def withdrawn(self, session_id: str, delivery_id: str) -> bool:
+        """Did the mod take this unsettled text back after all?"""
+        if not SESSION_ID.fullmatch(session_id) or not DELIVERY_ID.fullmatch(delivery_id):
+            return False
+        directory = self.state_root / "link" / session_id
+        return Link(directory, {}).result(delivery_id).get("phase") in {"withdrawn", "refused"}
+
     def adopt_late(self, session_id: str, delivery_id: str, text: str, since: float) -> int | None:
         """Replay only this attempt. A matching manual prompt is not a receipt."""
         if not SESSION_ID.fullmatch(session_id) or not DELIVERY_ID.fullmatch(delivery_id):
@@ -299,13 +416,18 @@ class FastSender:
                 and type(seq) is int and seq > base):
             # The bounded journal can already have rotated past this proof.
             return seq
+        if receipt.get("transport") == "link" and self.withdrawn(session_id, delivery_id):
+            # The mod took this text back: the same words in the journal are
+            # the person's own, not a receipt for it.
+            return None
         window = receipt.get("prompt_window")
         if (not isinstance(window, dict) or receipt.get("phase") not in ("pasting", "accepted")
                 or type(window.get("enter_mono")) is not int
                 or type(window.get("enter_wall")) not in (float, int)):
             return None
         hook = self.hook()
-        digest = hook.prompt_digest(text.replace("\r", "\n"))
+        digest = hook.prompt_digest(linked_text(text) if receipt.get("transport") == "link"
+                                    else text.replace("\r", "\n"))
         if digest != receipt.get("prompt_sha256"):
             return None
         start, wall = window["enter_mono"], window["enter_wall"]
@@ -457,6 +579,10 @@ class FastSender:
         pane, window = fields[:2]
         if not re.fullmatch(r"%[0-9]+", pane) or not re.fullmatch(r"@[0-9]+", window):
             raise NotSent(tr('transport.pane_unknown'))
+        link = Link.open(self.state_root, session_id)
+        if link is not None:
+            return self._send_linked(link, hook, session_id, text, payload, delivery_id,
+                                     socket, receipts, receipt_name, started)
         try:
             self._require_empty(socket, pane)
         except (OSError, subprocess.TimeoutExpired) as error:

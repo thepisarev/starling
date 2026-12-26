@@ -159,6 +159,43 @@ class FloodSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.messages, [])
         self.assertEqual(self.bridge.live_owners, {})
 
+    def asked(self, session_id, claude_id='claude-live'):
+        """Record what the prompt hook leaves after Claude accepted a prompt."""
+        self.bridge.starling_state_root = Path(self.temp.name) / 'starling-state'
+        journal = self.bridge.starling_state_root / 'sessions' / 'deliveries' / session_id / 'prompts.jsonl'
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        with journal.open('a') as stream:
+            stream.write(json.dumps({'seq': 1, 'claude_session_id': claude_id}) + '\n')
+
+    async def test_untouched_copy_does_not_silence_the_session_the_owner_talks_to(self):
+        # 24.12: /resume inside Claude opened a conversation that an idle copy
+        # already held; both lost their owner and replies stopped for a day.
+        copy = dict(self.info, id='s-copy')
+        self.asked('s-live')
+        self.asked('s-copy', claude_id='another-conversation')
+        for sessions in ([self.info, copy], [copy, self.info]):
+            await self.bridge._watch_once(self.app, sessions)
+            self.assertEqual(set(self.bridge.live_owners), {'s-live'})
+        self.append('reply after the copy appeared')
+        await self.bridge._watch_once(self.app, [copy, self.info])
+        self.assertEqual(self.bot.messages, [(100, 'reply after the copy appeared')])
+
+    async def test_two_used_copies_stay_silent_but_the_owner_is_told_once(self):
+        copy = dict(self.info, id='s-copy')
+        self.asked('s-live')
+        self.asked('s-copy')
+        await self.bridge._watch_once(self.app, [self.info, copy])
+        self.append('ambiguous output')
+        await self.bridge._watch_once(self.app, [copy, self.info])
+        self.assertEqual(self.bridge.live_owners, {})
+        self.assertEqual(self.bot.messages, [])  # a passing overlap is not reported
+        with patch('starling.bot.DUPLICATE_NOTICE_SECONDS', 0):
+            for _ in range(3):
+                await self.bridge._watch_once(self.app, [self.info, copy])
+        self.assertEqual(len(self.bot.messages), 1)
+        self.assertIn('s-live', self.bot.messages[0][1])
+        self.assertIn('s-copy', self.bot.messages[0][1])
+
     async def test_restart_recovery_is_bounded_by_time_without_discarding_recent_records(self):
         now = time.time()
         self.bridge.state.set_setting('last_active_seen:s-live', json.dumps({

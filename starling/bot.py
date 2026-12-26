@@ -94,6 +94,7 @@ except ModuleNotFoundError as error:
         raise
     project_family = None
 from .fast_send import FastSender, Unproven
+from .link import COMPACT_SECONDS, CONTROL_SECONDS, LinkLost
 from .starling import StarlingClient, StarlingControlNotSent, StarlingControlRejected, StarlingError, StarlingNotSent, StarlingSpawnError, claude_is_free
 from .topics import TopicManager, is_topic_rejection
 from .state import ATTACHMENT_PROMPT_BYTES, StateStore
@@ -124,6 +125,7 @@ from .voice import AUDIO_TYPES, GroqWhisper, TemporaryTranscriptionError, Transc
 logger = logging.getLogger(__name__)
 MAX_TELEGRAM_TEXT = 3800
 CONTROL_RECHECK_SECONDS = 5.0
+DUPLICATE_NOTICE_SECONDS = 60.0
 # Pace background messages for one private chat, with headroom for owner commands.
 OUTGOING_INTERVAL = 1.0
 OUTGOING_MINUTE_LIMIT = 50
@@ -289,6 +291,9 @@ class Bridge:
         # Only eligibility/generation/watermark checks may retire them.
         self.registry_available = False
         self.active_transcript_claims: set[str] = set()
+        self.duplicate_sessions: set[str] = set()
+        self.unowned_duplicates: dict[tuple[str, ...], float] = {}
+        self.duplicate_notice_retry_at = 0.0
         self.stopped_final_deliveries = self.state.stopped_finals()
         self.unverified_finals = set(self.stopped_final_deliveries)
         self.outbox_cutovers: dict[str, float] = {}
@@ -416,10 +421,23 @@ class Bridge:
                 owners[str(row["id"])] = row
         self.owner_transcript_paths = path_snapshot
         self.active_transcript_claims = set(by_path)
+        duplicates: set[str] = set()
+        unowned: dict[tuple[str, ...], float] = {}
         for rows in by_path.values():
-            # Ambiguous active aliases: never guess by selected chat or order.
-            if len(rows) == 1:
-                owners[str(rows[0]["id"])] = rows[0]
+            if len(rows) > 1:
+                # Ambiguous active aliases: never guess by selected chat or order.
+                # The hook journal is proof: a copy nobody ever asked anything
+                # cannot be the session this conversation is held in.
+                group = tuple(sorted(str(row["id"]) for row in rows))
+                rows = [row for row in rows if self._conversation_was_asked(row)]
+                if len(rows) != 1:
+                    duplicates.update(group)
+                    unowned[group] = self.unowned_duplicates.get(group, time.monotonic())
+                    continue
+                duplicates.update(set(group) - {str(rows[0]["id"])})
+            owners[str(rows[0]["id"])] = rows[0]
+        self.duplicate_sessions = duplicates
+        self.unowned_duplicates = unowned
         ids = set(owners)
         # Capture liveness even when muted or before the first topic sync.
         self.startup_topics.difference_update(ids)
@@ -475,6 +493,50 @@ class Bridge:
         if cancelled:
             logger.info("Cancelled %d outgoing deliveries for inactive/non-owner sessions", cancelled)
         return self.active_sessions_cache
+
+    def _conversation_was_asked(self, info: dict[str, Any]) -> bool:
+        """Did Claude accept a prompt of this conversation in this very session?"""
+        session_id = str(info.get("id") or "")
+        claude_id = str((info.get("claude") or {}).get("sessionId") or "")
+        if not claude_id or not re.fullmatch(r"s-[A-Za-z0-9._-]+", session_id):
+            return False
+        path = self.starling_state_root / "sessions" / "deliveries" / session_id / "prompts.jsonl"
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return False
+        for line in reversed(lines):
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue  # the hook may be writing the last row right now
+            if isinstance(row, dict) and row.get("claude_session_id") == claude_id:
+                return True
+        return False
+
+    async def _report_unowned_duplicates(self, bot: Any) -> None:
+        """Say once that replies stopped because two used sessions share a conversation."""
+        try:
+            reported = {tuple(group) for group in json.loads(self.state.get_setting("duplicate_notice") or "[]")}
+        except (TypeError, ValueError):
+            reported = set()
+        current = reported & set(self.unowned_duplicates)
+        chat_id = self.state.owner_chat()
+        if chat_id is not None and not self.muted() and time.monotonic() >= self.duplicate_notice_retry_at:
+            for group, since in self.unowned_duplicates.items():
+                if group in current or time.monotonic() - since < DUPLICATE_NOTICE_SECONDS:
+                    continue
+                title = self.state.get_setting(f"title:{group[0]}") or group[0]
+                try:
+                    await self._session_send(bot, group[0], bot.send_message, chat_id=chat_id, text=tr(
+                        "bridge.duplicate.notice", title=title, sessions="\n".join(group)))
+                except TelegramError:
+                    self.duplicate_notice_retry_at = time.monotonic() + 60
+                    logger.warning("Duplicate conversation notice failed", exc_info=True)
+                    break
+                current.add(group)
+        if current != reported:
+            self.state.set_setting("duplicate_notice", json.dumps(sorted(current)))
 
     @staticmethod
     def _path_signature(path: Path, *, content: bool = False) -> tuple:
@@ -4124,7 +4186,9 @@ class Bridge:
                     continue
                 successor = await self._follow_resumed_queue(target)
                 if successor is None:
-                    self.state.mark_attachment_session_unavailable(target)
+                    self.state.mark_attachment_session_unavailable(target, tr(
+                        "bridge.queue.duplicate" if target in self.duplicate_sessions
+                        else "session_unavailable_saved"))
                     continue
                 if session_id == target:
                     session_id = successor
@@ -4245,6 +4309,12 @@ class Bridge:
             if seq is not None and self.state.resolve_uncertain_attachment(delivery["id"], "delivered"):
                 logger.info("Uncertain send to %s confirmed late by hook row %s", session_id, seq)
                 settled = True
+            elif (seq is None and hasattr(fast, "withdrawn")
+                    and await asyncio.to_thread(fast.withdrawn, pasted_into, delivery["id"])
+                    and self.state.resolve_uncertain_attachment(delivery["id"], "resend")):
+                # The mod took the text back out of the box: proof, not a guess.
+                logger.info("Unsent text for %s was withdrawn; the queue sends it again", session_id)
+                settled = True
             elif (seq is None and str(delivery.get("last_error") or "").startswith(QUEUED_REASON)
                     and time.time() > since + LATE_ACK_SECONDS):
                 # Queued, but the hook never came: now it needs the owner's check.
@@ -4266,6 +4336,8 @@ class Bridge:
         """
         settled = False
         for delivery in self.state.uncertain_session_deliveries(session_id):
+            if not self.state.is_control_delivery(delivery["id"]):
+                continue  # the owner may well send JSON as text
             try:
                 kind = json.loads(delivery.get("prompt") or "").get("kind")
             except (ValueError, AttributeError):
@@ -4300,6 +4372,8 @@ class Bridge:
         """Mark /compact sends left unknown before this compaction as delivered."""
         settled = False
         for delivery in self.state.uncertain_session_deliveries(session_id):
+            if not self.state.is_control_delivery(delivery["id"]):
+                continue  # the owner may well send JSON as text
             try:
                 kind = json.loads(delivery.get("prompt") or "").get("kind")
             except (ValueError, AttributeError):
@@ -4502,7 +4576,8 @@ class Bridge:
             previous = self.attachment_recovery_seen.get(session_id)
             observed[session_id] = signature
             if previous is None:
-                recovered = (head["last_error"] in {tr("session_unavailable_saved"), tr("bridge.queue.stopped")}
+                recovered = (head["last_error"] in {tr("session_unavailable_saved"), tr("bridge.queue.stopped"),
+                                                    tr("bridge.queue.duplicate")}
                              or (bool(identity[1]) and head["last_error"] == tr("claude_not_ready_for_files"))
                              or bool(journal))
             else:
@@ -6921,7 +6996,83 @@ class Bridge:
         tui = info.get("tui") if isinstance(info, dict) and isinstance(info.get("tui"), dict) else {}
         return tui.get("class") == "ready"
 
+    async def _deliver_linked_control(self, delivery: dict, bot: Any) -> bool:
+        """Run the command inside Claude Code. False: this session has no link."""
+        session_id, delivery_id = delivery["session_id"], delivery["id"]
+        fast = getattr(self.starling, "fast", None)
+        link = await asyncio.to_thread(fast.link, session_id) if hasattr(fast, "link") else None
+        if link is None:
+            return False
+        try:
+            payload = json.loads(delivery["prompt"])
+            kind, value = str(payload["kind"]), str(payload.get("value") or "")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return False
+        if kind not in {"model", "effort", "compact"}:
+            return False
+
+        def wait(reason: str) -> None:
+            self.state.defer_control_delivery(delivery_id, reason, delay=3)
+            self.state.let_messages_pass(delivery_id)
+
+        if self._compact_in_progress(session_id):
+            wait(tr('bridge.control.compacting'))
+            return True
+        if kind == "compact" and link.busy:
+            wait(tr('bridge.control.waits_for_idle'))
+            return True
+        info = (self.live_owners or {}).get(session_id) or {}
+        before = self._snapshot_for_info(info) if info else None
+        async with self.session_locks[session_id]:
+            if self.muted() or not self.state.attachment_delivery_pending(session_id, delivery_id):
+                if self.muted():
+                    self.state.defer_control_delivery(delivery_id, tr('bridge.control.paused'))
+                return True
+            if not self.state.start_attachment_delivery(delivery_id):
+                return True
+        started = time.time()
+        if kind == "compact":
+            percentage = context_percentage(before) if before else None
+            if percentage is not None:
+                self.state.set_setting(f"compact_before:{session_id}", str(percentage))
+            self.state.set_setting(f"compact_pending:{session_id}", str(started))
+        try:
+            answer = await asyncio.to_thread(link.request, delivery_id, kind, value=value)
+            if answer["phase"] == "started":
+                answer = await asyncio.to_thread(
+                    link.finish, delivery_id, COMPACT_SECONDS if kind == "compact" else CONTROL_SECONDS)
+        except (LinkLost, OSError):
+            answer = {}
+        phase, reason = answer.get("phase"), str(answer.get("reason") or "")
+        if kind == "compact" and phase in {"refused", "failed"}:
+            self.state.set_setting(f"compact_pending:{session_id}", "0")
+        if phase == "refused" and reason in {"busy", "dialog", "conversation", "expired", "silent"}:
+            wait(tr('bridge.control.waits_for_idle') if reason in {"busy", "dialog"}
+                 else tr('transport.link_refused', reason=reason))
+            return True
+        if phase not in {"done", "refused", "failed"}:
+            self.state.finish_attachment_delivery(
+                delivery_id, tr('bridge.control.check_context'), session_id=session_id, uncertain=True)
+            return True
+        link.forget(delivery_id)
+        self.state.finish_attachment_delivery(delivery_id, session_id=session_id)
+        name = f"{kind} {value}".strip()
+        logger.info("Command /%s in %s: %s in %.2fs", kind, session_id, phase, time.time() - started)
+        try:
+            if phase == "done" and kind == "compact":
+                # Pre/PostCompact hooks draw the compaction card with its numbers.
+                return True
+            result = _redact_secrets(str(answer.get("text") or ""), self.config.telegram_bot_token).strip()
+            text = (tr('bridge.control.link_done', command=name, result=f": {result[:300]}" if result else "")
+                    if phase == "done" else tr('bridge.control.link_failed', command=name, reason=reason[:300]))
+            await self._session_send(bot, session_id, bot.send_message, chat_id=self.state.owner_chat(), text=text)
+        except TelegramError:
+            logger.warning("Control notice failed for delivery %s", delivery_id, exc_info=True)
+        return True
+
     async def _deliver_control(self, delivery: dict, bot: Any) -> None:
+        if await self._deliver_linked_control(delivery, bot):
+            return
         chat_id = self.state.owner_chat()
         notifications = []
 
@@ -10938,6 +11089,7 @@ class Bridge:
             if not self.registry_available:
                 return
         sessions = self._set_live_owners(sessions)
+        await self._report_unowned_duplicates(application.bot)
         known = self.state.cursors()
         for info in sessions:
             session_id = str(info.get("id") or "")

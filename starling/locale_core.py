@@ -23,6 +23,8 @@ _TRANSPORT = {
     'transport.pane_restore_failed': 'active pane changed and input was not restored: {error}',
     'transport.pane_unknown': 'KZC_NOT_SENT: cannot identify Claude pane; prompt was not sent',
     'transport.paste_chip': 'Claude already has a paste chip; prompt was not sent',
+    'transport.link_mixed': 'somebody typed in the same input while the message was being placed',
+    'transport.link_refused': 'Claude Code did not take the text ({reason}); prompt was not sent',
     'transport.paste_incomplete': 'paste did not complete cleanly: {error}',
     'transport.prepare_failed': 'Send preparation failed ({error}); prompt was not sent',
     'transport.prepare_restore_failed': 'send preparation failed and input was not restored: {error}',

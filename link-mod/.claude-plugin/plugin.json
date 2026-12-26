@@ -1,0 +1,6 @@
+{
+  "name": "starling-link",
+  "version": "1.0.0",
+  "description": "Lets the Telegram bridge put a prompt in this session's box, change its model and read its state without looking at the screen.",
+  "license": "MIT"
+}

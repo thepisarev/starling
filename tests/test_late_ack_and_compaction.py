@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 from bridge_paths import bridge_script
 import test_attachment_queue as fixtures
 from starling.fast_send import FastSender
+from starling.i18n import tr
 from starling.starling import StarlingError
 
 
@@ -53,6 +54,21 @@ class LateAckAndCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.state.set_setting("compact_pending:s-one", "0")
         await self.drain()
         self.assertTrue(self.starling.calls)
+
+    async def test_message_to_a_conversation_open_twice_names_the_reason_and_goes_out_later(self):
+        # 25.12: the queue said "session stopped" about a live, idle session.
+        def info(session_id):
+            return {"id": session_id, "active": True, "claude": {
+                "sessionId": "claude-1", "transcript": str(Path(self.temp.name) / "shared.jsonl"), "status": "idle"}}
+
+        self.bridge._set_live_owners([info("s-one"), info("s-copy")])
+        await self.text(1, "разбери тикеты")
+        await self.drain()
+        self.assertFalse(self.starling.calls)
+        self.assertEqual([item["last_error"] for item in self.items()], [tr("bridge.queue.duplicate")])
+        self.bridge._set_live_owners([info("s-one")])
+        await self.drain()
+        self.assertEqual([item["status"] for item in self.items()], ["delivered"])
 
     async def test_a_stale_compaction_mark_does_not_hold_the_queue(self):
         self.bridge.state.set_setting("compact_pending:s-one", str(time.time() - 700))

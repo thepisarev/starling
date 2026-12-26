@@ -16,6 +16,11 @@ from pathlib import Path
 
 SETTINGS = ".claude/settings.json"
 CLAUDE_MD = ".claude/CLAUDE.md"
+KEYBINDINGS = ".claude/keybindings.json"
+LINK_MOD = ".claude/skills/starling-link/hooks/register.ts"
+# Submits only in the prompt box: Enter would also answer a dialog that opened
+# a moment earlier. link.py presses it; nobody is expected to type it.
+SUBMIT_CHORD = ("ctrl+x ctrl+f", "chat:submit")
 SERVICE = "starling-telegram.service"
 DATA = ".local/share/starling-telegram"
 BOT_ENV = ".config/starling-telegram/env"
@@ -160,6 +165,27 @@ def merged_claude_md(home: Path, original: bytes) -> bytes:
     return block + original
 
 
+def merged_keybindings(path: Path) -> bytes:
+    """Add the bridge's submit chord and keep everything the user bound."""
+    original = path.read_bytes() if path.exists() else b""
+    current = json.loads(original) if original.strip() else {
+        "$schema": "https://www.schemastore.org/claude-code-keybindings.json",
+        "$docs": "https://code.claude.com/docs/en/keybindings", "bindings": []}
+    chord, action = SUBMIT_CHORD
+    groups = current.setdefault("bindings", [])
+    chats = [group for group in groups if group.get("context") == "Chat"]
+    bound = [group["bindings"][chord] for group in groups if chord in group.get("bindings", {})]
+    if bound == [action]:
+        return original
+    if bound:
+        raise ValueError(f"{path}: {chord} is already bound; the bridge needs it for {action}")
+    if not chats:
+        chats = [{"context": "Chat", "bindings": {}}]
+        current["bindings"].extend(chats)
+    chats[0].setdefault("bindings", {})[chord] = action
+    return (json.dumps(current, ensure_ascii=False, indent=2) + "\n").encode()
+
+
 def plan(home: Path, files: dict) -> list:
     preserve = {".claude/statusline.sh"}
     if STARLING_LAUNCHER in files:
@@ -167,9 +193,13 @@ def plan(home: Path, files: dict) -> list:
         files = {**files, SESSION_CLI: (SESSION_CLI_WRAPPER, 0o755)}
         # Use the resource limits and tmux configuration of an existing session host.
         preserve.update((".config/systemd/user/kzc.slice", ".config/kzc/tmux.conf"))
+    if LINK_MOD in files:
+        files = {**files, KEYBINDINGS: (merged_keybindings(home / KEYBINDINGS), 0o600)}
     changes = []
     for relative, (content, mode) in files.items():
         target = home / relative
+        if relative == KEYBINDINGS and target.exists():
+            mode = target.stat().st_mode & 0o777
         if relative == SETTINGS:
             content = merged_settings(target, content)
             mode = (target.stat().st_mode & 0o777) if target.exists() else 0o600

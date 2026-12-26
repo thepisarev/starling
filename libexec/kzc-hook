@@ -202,6 +202,9 @@ def save_prompt_journal(directory: int, rows: list[dict]) -> None:
             pass
 
 
+ESCAPED_TAG = re.compile(r'<(?:\\/?|/\\)pasted_content\b')
+
+
 def acknowledge_delivery(payload: dict, kzc_id: str) -> None:
     prompt, claude_id = payload.get('prompt'), payload.get('session_id')
     if (not isinstance(prompt, str) or not isinstance(claude_id, str)
@@ -213,7 +216,8 @@ def acknowledge_delivery(payload: dict, kzc_id: str) -> None:
     content = wrapper.group(2) if wrapper else None
     if content is not None and re.search(r'</?pasted_content\b', content):
         content = None
-    elif content is not None:
+    elif content is not None or ESCAPED_TAG.search(prompt):
+        content = prompt if content is None else content
         # Claude Code escapes a literal tag inside the queued text
         # ("<pasted_content>" arrives as "<\pasted_content>"); the bridge
         # hashes what it sent, so undo exactly that escape.
@@ -255,6 +259,9 @@ def claim_prompt(kzc_id: str, delivery_id: str, base: int, claude_id: str, diges
     with prompt_journal(kzc_id) as (directory, rows):
         for row in rows:
             if (row['seq'] > base and prompt_in_window(row, window)
+                    # A linked send knows its conversation; the same words typed
+                    # in another one are not its receipt.
+                    and (window or {}).get('conversation') in (None, row['claude_session_id'])
                     and digest in (row['prompt_sha256'], row.get('content_sha256'))
                     and row.get('claimed_by') in (None, delivery_id)):
                 if not row.get('claimed_by'):

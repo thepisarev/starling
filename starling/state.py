@@ -2095,8 +2095,8 @@ class StateStore:
                 (head["delivery_id"], session_id),
             ).rowcount)
 
-    def mark_attachment_session_unavailable(self, session_id: str) -> None:
-        error = tr('session_unavailable_saved')
+    def mark_attachment_session_unavailable(self, session_id: str, error: str | None = None) -> None:
+        error = error or tr('session_unavailable_saved')
         with self._db:
             # The generic queue trigger wakes legacy summaries on real
             # changes. A periodic liveness check must preserve their silence.
@@ -2590,6 +2590,24 @@ class StateStore:
             "AND EXISTS (SELECT 1 FROM attachment_queue q WHERE q.delivery_id=d.id "
             "AND q.status='uncertain' AND q.removed=0) ORDER BY d.created_at,d.id", (session_id,),
         )
+
+    def is_control_delivery(self, delivery_id: str) -> bool:
+        """The queue row says what a delivery is; its text may look like anything."""
+        return self._db.execute(
+            "SELECT 1 FROM attachment_queue WHERE delivery_id=? AND kind='control' LIMIT 1", (delivery_id,),
+        ).fetchone() is not None
+
+    def let_messages_pass(self, delivery_id: str) -> None:
+        """A command that waits for the end of a turn goes behind the messages after it."""
+        with self._db:
+            self._db.execute(
+                "UPDATE attachment_queue SET queue_order=(SELECT MAX(o.queue_order)+1 FROM attachment_queue o) "
+                "WHERE delivery_id=? AND kind='control' AND status IN ('pending','blocked') AND removed=0 "
+                "AND EXISTS (SELECT 1 FROM attachment_queue later WHERE later.session_id=attachment_queue.session_id "
+                "AND later.kind!='control' AND later.status IN ('pending','blocked') AND later.removed=0 "
+                "AND (later.queue_order,later.id)>(attachment_queue.queue_order,attachment_queue.id))",
+                (delivery_id,),
+            )
 
     def resolve_uncertain_attachment(self, delivery_id: str, choice: str) -> str | None:
         """Resolve one frozen receipt atomically; every stale card is a no-op."""

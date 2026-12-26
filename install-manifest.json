@@ -160,6 +160,22 @@
     "install": ".local/share/starling-telegram/app/starling/message_ledger.py"
   },
   {
+    "source": "starling/link.py",
+    "install": ".local/share/starling-telegram/app/starling/link.py"
+  },
+  {
+    "source": "link-mod/.claude-plugin/plugin.json",
+    "install": ".claude/skills/starling-link/.claude-plugin/plugin.json"
+  },
+  {
+    "source": "link-mod/hooks/hooks.json",
+    "install": ".claude/skills/starling-link/hooks/hooks.json"
+  },
+  {
+    "source": "link-mod/hooks/register.ts",
+    "install": ".claude/skills/starling-link/hooks/register.ts"
+  },
+  {
     "source": "starling/outbound.py",
     "install": ".local/share/starling-telegram/app/starling/outbound.py"
   },

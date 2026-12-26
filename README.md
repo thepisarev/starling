@@ -110,12 +110,18 @@ See [SECURITY.md](SECURITY.md) for the threat model and how to report a vulnerab
 Telegram ──► Starling (one Python process, SQLite)
                 │  routes text / voice / files, renders buttons
                 ▼
-           tmux ──► claude  (your real interactive sessions)
-                │
-   hooks ◄──────┘  UserPromptSubmit / Stop / PreToolUse confirm delivery,
-                   carry answers, questions and approvals back to Telegram;
-                   tiny async tool hooks feed the live status line
+           the link mod, inside your real interactive `claude` in tmux
+                │  puts the exact text in the prompt box, runs /model,
+                │  /effort and /compact, reports busy / waiting / idle
+                ▼
+   hooks ────► UserPromptSubmit / Stop / PreToolUse confirm delivery,
+               carry answers, questions and approvals back to Telegram;
+               tiny async tool hooks feed the live status line
 ```
+
+Starling does not guess from the screen whether Claude Code took a message. The installer adds a small [Claude Code mod](link-mod/hooks/register.ts) (`~/.claude/skills/starling-link`) that says so: accepted, not sent, or waiting in Claude's own queue. It never touches a draft you are typing, and it submits with a key that works only in the prompt box (`ctrl+x ctrl+f`, added to `~/.claude/keybindings.json`), so a message can never answer a permission dialog.
+
+Sessions that were already open pick the mod up after `/restart`. Tested with Claude Code 2.1.358; a session without the mod uses the earlier paste path.
 
 ## Contributing
 
