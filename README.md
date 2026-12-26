@@ -72,6 +72,16 @@ starling new my-project            # a Claude Code session Starling can see
 Send `/start` to your bot. That's it.
 
 
+## Updating
+
+```sh
+cd starling                      # the folder you cloned it into
+git checkout main && git pull
+python3 install.py
+```
+
+Then type `/restart` in every open Claude Code session. Settings, the bot token and the message queue are kept. The installer prints a `Backup:` path; `python3 install.py --rollback <that path>` brings the previous version back.
+
 ## How it compares
 
 Most tools make you pick a compromise: weekend scripts drop messages when Claude is busy, official remotes give you one session through someone else's servers. Starling drives your own tmux sessions directly, with nothing in between but Telegram.

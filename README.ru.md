@@ -74,6 +74,16 @@ starling new my-project            # сессия Claude Code, которую в
 Напишите боту `/start`. Готово.
 
 
+## Обновление
+
+```sh
+cd starling                      # папка, куда вы его скачали
+git checkout main && git pull
+python3 install.py
+```
+
+Затем наберите `/restart` в каждой открытой сессии Claude Code. Настройки, токен бота и очередь сообщений сохраняются. Установщик печатает путь `Backup:` — вернуть прежнюю версию можно командой `python3 install.py --rollback <этот путь>`.
+
 ## Сравнение
 
 | | **Starling** | Простые Telegram-боты | Remote Control (Anthropic) | Channels + Telegram (Anthropic) | Happy |

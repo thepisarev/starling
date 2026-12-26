@@ -6,7 +6,17 @@ On Linux with a systemd user manager, install Python 3.11+ with venv, Bash, tmux
 python3 install.py
 ```
 
-Run `~/.local/bin/starling-bot-connect` to connect the bot token and your numeric Telegram user ID. Run the installer again to update. Existing Claude settings and bot credentials are preserved.
+Run `~/.local/bin/starling-bot-connect` to connect the bot token and your numeric Telegram user ID. Existing Claude settings are preserved.
+
+### Updating
+
+```sh
+cd starling                      # the folder you cloned it into
+git checkout main && git pull
+python3 install.py
+```
+
+Then type `/restart` in every open Claude Code session. Settings, the bot token and the message queue are kept. The installer prints a `Backup:` path; `python3 install.py --rollback <that path>` brings the previous version back.
 
 Start a session with `starling new <project-or-path> [title]`. Fleet Marshal can use the installed `kzc` command to find and control the same sessions.
 
