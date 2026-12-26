@@ -15,7 +15,7 @@ Run many live Claude Code sessions from your phone — real CLI, voice, large fi
 
 https://github.com/user-attachments/assets/cb02c581-dfaa-4bb5-ac0b-eacd4dfd87ea
 
-> **v0.11 — early release.** Used daily by its author for months, new to everyone else. If install fails, please [open an issue](../../issues) — it gets fixed fast.
+> **v0.13 — early release.** Used daily by its author for months, new to everyone else. If install fails, please [open an issue](../../issues) — it gets fixed fast.
 
 ---
 
@@ -49,9 +49,10 @@ Most Telegram bridges for Claude Code are weekend scripts: one session, plain te
 | **Voice** | voice notes transcribed by any OpenAI-compatible endpoint — Groq, OpenAI or your local Whisper |
 | **Files** | photos, videos, documents up to 20 MB with the cloud Bot API, up to 2 GB with a local Bot API server; files are stored outside your repo and passed to Claude as paths |
 | **Files back** | Claude can send you images and documents; `/file <path>` fetches one on demand |
-| **Control** | `/model`, `/effort`, `/compact`, `/context` with warnings at 70/85/95% |
+| **Control** | `/model`, `/effort`, `/compact`, `/context` with warnings at 70/85/95%; one warning when 80% and 95% of the 5-hour or weekly limit is used |
+| **Side questions** | `/btw what are you doing now?` — a copy of the conversation answers in seconds; the running turn is not interrupted |
 | **Rich answers** | Claude's Markdown — bold, code, lists and real tables — renders natively in Telegram |
-| **Terminal** | `/cap` — the live terminal with arrow, Enter, Esc, Tab and 1–9 keys in one message that redraws after each tap; `/x` interrupts the turn (Esc) |
+| **Terminal** | `/cap` — the live terminal with arrow, Enter, Esc, Tab and 1–9 keys in one message that redraws after each tap; `/x` interrupts the turn and says so only once it has ended |
 | **Settings** | `/settings` — one message with switches: live status, topics per session, topic sidebar, session keyboard |
 | **Ops** | `/status`, `/health`, `/queue`, `/off` · `/on` to pause the mirror without stopping Claude; the menu shows the everyday commands, `/help` lists all |
 

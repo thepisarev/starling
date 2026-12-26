@@ -120,6 +120,12 @@ class LinkedSendTests(unittest.TestCase):
     def receipt(self):
         return self.sender._receipt(SESSION, DELIVERY)
 
+    def test_text_for_another_conversation_is_not_handed_over(self):
+        self.start(conversation="claude-2")
+        with self.assertRaises(fast_send.NotSent):
+            self.sender.send(SESSION, "hello", DELIVERY, conversation="claude-1")
+        self.assertEqual((self.mod.requests, self.keys), ([], []))
+
     def test_text_is_accepted_with_one_key_that_is_not_enter(self):
         self.start()
         self.on_key = lambda: self.submitted("привет\nмир")

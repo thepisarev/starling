@@ -53,6 +53,8 @@ EN = {
     "bridge.control.cursor_restored": "Input field focused. Messages can be sent.",
     "bridge.control.interrupt_failed": "Couldn't interrupt: {exc}",
     "bridge.control.interrupted": "Current Claude turn interrupted.",
+    "bridge.control.interrupt_idle": "Nothing is running in this session.",
+    "bridge.control.interrupt_unproven": "The stop key was sent, but the turn has not ended yet. See /cap.",
     "bridge.control.invalid_command": "Invalid control command.",
     "bridge.control.invalid_key": "Invalid control key.",
     "bridge.control.key_failed": "Couldn't send {tui_key_labels}: {exc}",
@@ -118,6 +120,7 @@ EN = {
         "/effort [level] — show or change effort\n"
         "/compact [instructions] — compact context\n"
         "/x or /esc — interrupt the current turn (Esc)\n"
+        "/btw question — ask aside while Claude works\n"
         "/cap — terminal screen with keys (also /capture, /keys)\n"
         "/file PATH — download a workspace file\n"
         "/inbox — collect files without starting a turn\n"
@@ -449,6 +452,8 @@ RU = {
     "bridge.control.cursor_restored": "Курсор в поле ввода, сообщения уходят.",
     "bridge.control.interrupt_failed": "Не удалось прервать: {exc}",
     "bridge.control.interrupted": "Текущий ход Claude прерван.",
+    "bridge.control.interrupt_idle": "Сейчас ничего не выполняется.",
+    "bridge.control.interrupt_unproven": "Клавиша нажата, но ход ещё не закончился. Проверь /cap.",
     "bridge.control.invalid_command": "Некорректная команда управления.",
     "bridge.control.invalid_key": "Некорректная клавиша управления.",
     "bridge.control.key_failed": "Не удалось отправить {tui_key_labels}: {exc}",
@@ -514,6 +519,7 @@ RU = {
         "/effort [уровень] — посмотреть или сменить effort\n"
         "/compact [инструкции] — сжать контекст\n"
         "/x или /esc — прервать текущий ход (Esc)\n"
+        "/btw вопрос — спросить сбоку, пока Claude работает\n"
         "/cap — экран терминала с клавишами (то же: /capture, /keys)\n"
         "/file путь — скачать файл из рабочей папки\n"
         "/inbox — складывать файлы в папку без хода Claude\n"

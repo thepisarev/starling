@@ -94,6 +94,7 @@ except ModuleNotFoundError as error:
         raise
     project_family = None
 from .fast_send import FastSender, Unproven
+from .live_state import LiveState
 from .link import COMPACT_SECONDS, CONTROL_SECONDS, LinkLost
 from .starling import StarlingClient, StarlingControlNotSent, StarlingControlRejected, StarlingError, StarlingNotSent, StarlingSpawnError, claude_is_free
 from .topics import TopicManager, is_topic_rejection
@@ -248,7 +249,7 @@ def _interactive_hook(event: dict[str, Any]) -> bool:
     )
 
 
-class Bridge:
+class Bridge(LiveState):
     def __init__(self, config: Config) -> None:
         self.config = config
         config.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -274,6 +275,7 @@ class Bridge:
             self.state.set_setting("delivery_paused", "0")
             self.state.set_setting("delivery_warning_at", "")
         self.starling_state_root = Path(os.environ.get("KZC_STATE_DIR") or "~/.local/state/kzc").expanduser()
+        self.state.conversation_of = self._current_conversation
         self.state.migrate_pending_attachment_prompts(self.starling_state_root)
         self.message_ledger = MessageLedger(self.state, config.allowed_user_id)
         self.outbound = OutboundLimiter(message_ledger=self.message_ledger)
@@ -2126,6 +2128,9 @@ class Bridge:
         await self._reply_general(update, text, reply_markup=keyboard)
 
     def _waiting_for_owner(self, session_id, claude):
+        link = self.session_link(session_id)
+        if link is not None and link.own_menu:
+            return False
         return claude.get("status") == "waiting" or bool(self.state.get_setting(f"waiting_card_id:{session_id}"))
 
     def _activity_label(self, item: dict[str, Any]) -> tuple[str, str]:
@@ -4416,7 +4421,8 @@ class Bridge:
         async with self.attachment_send_locks[session_id]:
             for _ in range(2):
                 async with self.session_locks[session_id]:
-                    if self.muted() or self._compaction_holds_delivery(session_id):
+                    if (self.muted() or self._compaction_holds_delivery(session_id)
+                            or self._held_for_conversation(session_id)):
                         break
                     delivery = self.state.prepare_attachment_delivery(session_id, now=now, force=force)
                     if delivery is None:
@@ -4494,7 +4500,9 @@ class Bridge:
                             continue
                     # No I/O between the durable claim and the actual insert.
                     send_started = True
-                    await self.starling.send(session_id, delivery["prompt"], delivery_id=delivery["id"])
+                    await self.starling.send(
+                        session_id, delivery["prompt"], delivery_id=delivery["id"],
+                        **({"conversation": delivery["conversation"]} if delivery.get("conversation") else {}))
                 except Exception as exc:
                     if not send_started:
                         reason = _redact_secrets(str(exc), self.config.telegram_bot_token).split("\n", 1)[0]
@@ -4527,6 +4535,8 @@ class Bridge:
                     async with self.session_locks[session_id]:
                         # Rows reassigned while the send was in flight stay pending.
                         self.state.finish_attachment_delivery(delivery["id"], now=now, session_id=session_id)
+        if bot is not None and not self.muted():
+            await self._ask_conversation(bot, session_id)
         if attempted:
             self.attachment_idle_passes.pop(session_id, None)
         return attempted
@@ -5261,6 +5271,10 @@ class Bridge:
             return await self._attachment_action(update, action, payload)
         if action in {"tui_choose", "tui_choose_confirm", "tui_choose_decline"}:
             return await self._waiting_choice_action(update, action, payload)
+        if action == "menu_close":
+            return await self._close_menu(update, payload)
+        if action in {"conversation_send", "conversation_drop"}:
+            return await self._conversation_action(update, action, payload)
         if action == "inbox":
             session_id = str(payload.get("session_id") or "")
             mode = str(payload.get("mode") or "")
@@ -5669,6 +5683,7 @@ class Bridge:
                     )
                     return False
                 self.state.invalidate_action_group(f"permission:{event_id}")
+                self._card_answered(event_id)
                 if decision == "allow":
                     accepted = tr('bridge.permission.granted')
                     if event_name == "PermissionDenied":
@@ -5727,6 +5742,9 @@ class Bridge:
             return await self._finish_elicitation(update, payload, allow=False)
         await self._reply_ephemeral(update, tr('bridge.action.unknown'), session_id=action_session)
 
+    def _without_secrets(self, text: str) -> str:
+        return _redact_secrets(text, self.config.telegram_bot_token)
+
     @staticmethod
     def _hook_text(text: str) -> str:
         # Telegram counts UTF-16 units, including two for astral emoji.
@@ -5751,6 +5769,7 @@ class Bridge:
         return current
 
     def _remember_question_route(self, message_id: int, payload: dict[str, object]) -> None:
+        self._card_moved(str(payload.get("event_id") or ""), message_id)
         session_id = str(payload.get("session_id") or "")
         self.state.remember_route(message_id, session_id)
         self.state.set_setting(
@@ -6005,6 +6024,7 @@ class Bridge:
                 input_ids=payload.get("_input_ids"),
             )
             self.state.invalidate_action_group(str(payload.get("_action_group") or ""))
+            self._card_answered(str(payload.get("event_id") or ""))
             self.state.clear_pending_question(str(payload.get("event_id") or ""))
             (self.config.questions_dir / f"{event_id}.json").unlink(missing_ok=True)
             await self._session_reply(update, reply_session_id,
@@ -6078,6 +6098,7 @@ class Bridge:
                 input_ids=[update._input_id] if getattr(update, "_input_id", None) is not None else None,
             )
             self.state.invalidate_action_group(str(payload.get("_action_group") or ""))
+            self._card_answered(str(payload.get("event_id") or ""))
             self.state.clear_pending_question(str(payload.get("event_id") or ""))
             event_id = str(payload.get("event_id") or "")
             (self.config.questions_dir / f"{event_id}.json").unlink(missing_ok=True)
@@ -7015,6 +7036,9 @@ class Bridge:
             self.state.defer_control_delivery(delivery_id, reason, delay=3)
             self.state.let_messages_pass(delivery_id)
 
+        if delivery.get("conversation") and link.conversation != delivery["conversation"]:
+            self.state.defer_control_delivery(delivery_id, tr('bridge.queue.session_changed'), delay=3)
+            return True
         if self._compact_in_progress(session_id):
             wait(tr('bridge.control.compacting'))
             return True
@@ -8008,9 +8032,9 @@ class Bridge:
         try:
             # starling serializes physical terminal writes. Waiting for the current
             # atomic paste must not hold admission or the session-selection lock.
-            await self._apply_interrupt(session_id, self._wait_terminal_control(
-                update, session_id, self.starling.interrupt(session_id)))
-            await self._reply_session(update, session_id, tr('bridge.control.interrupted'))
+            await self._reply_session(update, session_id, await self._stop_turn(
+                session_id, lambda: self._apply_interrupt(session_id, self._wait_terminal_control(
+                    update, session_id, self.starling.interrupt(session_id)))))
         except StarlingError as exc:
             await self._reply_session(update, session_id, tr('bridge.control.interrupt_failed', exc=exc))
 
@@ -9177,6 +9201,7 @@ class Bridge:
                     await self._process_events(application, interactive_only=True)
                     if self.live_owners is not None:
                         await self._retry_question_cards(application)
+                    await self._settle_cards(application.bot)
                 self.hook_progress = time.monotonic()
             except Exception:
                 logger.exception("Interactive hook watcher iteration failed")
@@ -9231,6 +9256,7 @@ class Bridge:
                     (self._ensure_question_popups, ()),
                     (self._watch_tui_gates, (application, sessions)),
                     (self._watch_context_thresholds, (application, sessions)),
+                    (self._watch_limits, (application, sessions)),
                     (self._sync_session_keyboard, (application.bot,)),
                     (self._sync_session_topics, (application.bot, sessions)),
                     (self._watch_hook_drift, (application, now)),
@@ -10242,6 +10268,7 @@ class Bridge:
             )
             if session_id:
                 self.state.remember_route(sent.message_id, session_id)
+            self._card_opened(event, event_id, chat_id, sent.message_id, retry_until)
             return True
 
         if event_name == "PreToolUse" and event.get("tool_name") == "AskUserQuestion":
@@ -10271,6 +10298,7 @@ class Bridge:
             )
             if session_id:
                 self._remember_question_route(sent.message_id, payload)
+            self._card_opened(event, event_id, chat_id, sent.message_id, permission_deadline(event))
             self._question_card_sent(payload)
             return True
 
@@ -10327,6 +10355,7 @@ class Bridge:
             )
             if session_id:
                 self._remember_question_route(sent.message_id, payload)
+            self._card_opened(event, event_id, chat_id, sent.message_id, expires_at)
             return True
 
         if event_name == "Notification":
@@ -10916,6 +10945,7 @@ class Bridge:
             str(item.get("session_id") or "")
             for item in self.state.pending_questions()
         }
+        self._clear_cards_of_ended_sessions(sessions)
         for info in sessions:
             session_id = str(info.get("id") or "")
             if not session_id or not await self._eligible_session(session_id):
@@ -10930,6 +10960,13 @@ class Bridge:
                 else:
                     self.state.set_setting(f"tui_alert:{session_id}", "")
                 continue
+            link = self.session_link(session_id)
+            if await self._watch_own_menu(application, session_id, link,
+                                          str(info.get("title") or session_id)):
+                continue
+            if link is not None and link.state.get("status") != "waiting" and was_waiting:
+                self._clear_waiting_dialog(session_id)
+                alert, was_waiting = "", False
             # Busy panes animate continuously. Hooks carry interactive
             # questions/permissions; only idle output is a useful screen signal.
             claude = info.get("claude") or {}
@@ -11020,6 +11057,9 @@ class Bridge:
                 if kind == "ready" and previous_kind != "ready":
                     self._wake_attachment_retry(application, session_id, self.state.attachment_queue_head(session_id))
             hint = str(tui.get("hint") or "")
+            if (kind == "waiting" and link is not None
+                    and (self.session_link(session_id) or link).state.get("status") != "waiting"):
+                continue  # A list on the screen, not a question: Claude Code waits for nobody.
             if kind == "waiting":
                 self.waiting_gaps.discard(session_id)
                 title = str(inspected.get("title") or info.get("title") or session_id)
@@ -12148,6 +12188,7 @@ class Bridge:
             commands = [
                 BotCommand("cap", tr("command.capture")),
                 BotCommand("x", tr("command.x")),
+                BotCommand("btw", tr("command.btw")),
                 BotCommand("resume", tr("command.resume")),
                 BotCommand("new", tr("command.new")),
                 BotCommand("model", tr("command.model")),
@@ -12259,6 +12300,7 @@ class Bridge:
         application.add_handler(CommandHandler(["x", "esc", "interrupt"], self.interrupt))
         application.add_handler(CommandHandler(["cap", "capture"], self.capture))
         application.add_handler(CommandHandler("keys", self.keys))
+        application.add_handler(CommandHandler("btw", self.btw))
         application.add_handler(CommandHandler("file", self.file))
         application.add_handler(CommandHandler("inbox", self.inbox))
         application.add_handler(CommandHandler("queue", self.queue))

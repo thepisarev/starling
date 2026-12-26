@@ -10,10 +10,13 @@ const POLL_MS = 5000
 const PRUNE_MS = 3600000
 // Longer than the bridge looks for a late result (30 minutes).
 const KEEP_MS = 86400000
+// A menu can be drawn a moment after its command has returned.
+const OWN_MENU_MS = 1500
+const TALK_CHARS = 60000
 
 type Request = {
   id: string
-  op: 'send' | 'model' | 'effort' | 'compact'
+  op: 'send' | 'model' | 'effort' | 'compact' | 'aside'
   text?: string
   value?: string
   conversation?: string
@@ -25,6 +28,18 @@ let pid = 0
 let writes = 0
 let status: { status: string; waitingFor?: string } = { status: 'idle' }
 let turn = ''
+let isRunning = false
+let turnEndedAt = 0
+// Who opened the dialog on the screen. A menu a person opened with a command or
+// a key is not Claude asking for anything.
+let commands = 0
+let commandAt = 0
+let askedAt = 0
+// When the last wait of each kind ended: a closed menu says nothing about a permission.
+const settled: Record<string, number> = {}
+let opener: 'person' | 'claude' = 'person'
+let publishing: Promise<void> | undefined
+let isStale = false
 let draining = false
 let again = false
 // The one text of ours that may be in the box: set before the fill, cleared
@@ -59,10 +74,57 @@ async function answer($: any, id: string, phase: string, extra: object = {}) {
   await writeFile($, `out/${id}.json`, { id, phase, conversation: await $.session.id(), at: Date.now(), ...extra })
 }
 
-async function publish($: any) {
-  await writeFile($, 'state.json', {
-    v: VERSION, pid, conversation: await $.session.id(), ...status, turn, at: Date.now(),
-  })
+// One writer at a time: two overlapping ones could leave the older state on top.
+function publish($: any): Promise<void> {
+  isStale = true
+  publishing ??= (async () => {
+    try {
+      while (isStale) {
+        isStale = false
+        const conversation = await $.session.id()
+        const { context, rateLimits } = await $.session.usage()
+        await writeFile($, 'state.json', {
+          v: VERSION, pid, conversation, ...status, turn, running: isRunning,
+          ...(status.status === 'waiting' ? { opener, askedAt } : {}), settled,
+          // An older bridge ignores this; a newer one asks an older mod for nothing it lacks.
+          can: ['aside'],
+          context: context.percent, limits: rateLimits, at: Date.now(),
+        })
+      }
+    } finally {
+      publishing = undefined
+    }
+  })()
+  return publishing
+}
+
+// A restarted session has sent no request yet, so there is no copy to ask; what
+// was said is there all the same.
+async function recentTalk($: any): Promise<string> {
+  const rows = await $.session.messages({ last: 400 })
+  if (!Array.isArray(rows)) return ''
+  return rows.filter(row => row.text.trim())
+    .map(row => `${row.role}: ${row.text.trim()}`).join('\n\n').slice(-TALK_CHARS)
+}
+
+// A copy of the conversation answers; the conversation itself sees nothing.
+async function aside($: any, request: Request) {
+  try {
+    await answer($, request.id, 'started')
+    let reply = await $.model.fork({ prompt: request.text ?? '' })
+    if (!reply.isAnswered && reply.reason === 'nothing-to-fork') {
+      const talk = await recentTalk($)
+      if (!talk) return answer($, request.id, 'refused', { reason: 'empty' })
+      reply = await $.model.complete({
+        model: await $.session.model(), prompt: `<conversation>\n${talk}\n</conversation>\n\n${request.text}`,
+      })
+    }
+    await (reply.isAnswered
+      ? answer($, request.id, 'done', { text: reply.text })
+      : answer($, request.id, 'failed', { reason: reply.reason }))
+  } catch (error: any) {
+    await answer($, request.id, 'failed', { reason: String(error?.message ?? error).slice(0, 300) })
+  }
 }
 
 async function send($: any, request: Request) {
@@ -116,6 +178,8 @@ async function send($: any, request: Request) {
 }
 
 async function command($: any, request: Request) {
+  if (!['model', 'effort', 'compact'].includes(request.op))
+    return answer($, request.id, 'refused', { reason: 'unknown operation' })
   await answer($, request.id, 'started')
   const value = request.value ?? ''
   if (request.op === 'model') {
@@ -149,6 +213,8 @@ async function handle($: any, name: string) {
   if (Date.now() > request.expires) return answer($, request.id, 'refused', { reason: 'expired' })
   if (request.conversation && request.conversation !== await $.session.id())
     return answer($, request.id, 'refused', { reason: 'conversation' })
+  // Not awaited: it touches neither the box nor the turn, and takes seconds.
+  if (request.op === 'aside') return void aside($, request)
   if (status.status === 'waiting') return answer($, request.id, 'refused', { reason: 'dialog' })
   if (request.op === 'compact' && status.status !== 'idle')
     return answer($, request.id, 'refused', { reason: 'busy' })
@@ -225,6 +291,13 @@ export const register: Register = on => {
   })
 
   on('session.state', async ($, e, next) => {
+    if (e.status === 'waiting' && (status.status !== 'waiting' || status.waitingFor !== e.waitingFor)) {
+      askedAt = Date.now()
+      const isPerson = commands > 0 || askedAt - commandAt < OWN_MENU_MS
+        || !(isRunning || askedAt - turnEndedAt < OWN_MENU_MS)
+      opener = e.waitingFor === 'dialog open' && isPerson ? 'person' : 'claude'
+    }
+    if (status.waitingFor && status.waitingFor !== e.waitingFor) settled[status.waitingFor] = Date.now()
     status = { status: e.status, ...(e.waitingFor ? { waitingFor: e.waitingFor } : {}) }
     if (dir) void publish($).catch(() => undefined)
     return next(e)
@@ -237,9 +310,32 @@ export const register: Register = on => {
   })
 
   on('turn.start', async ($, e, next) => {
-    if (!e.agentId) turn = e.turnId
+    if (!e.agentId) {
+      turn = e.turnId
+      isRunning = true
+      if (dir) void publish($).catch(() => undefined)
+    }
     return next(e)
   })
+
+  on('turn.complete', async ($, e, next) => {
+    if (!e.agentId) {
+      isRunning = false
+      turnEndedAt = Date.now()
+      if (dir) void publish($).catch(() => undefined)
+    }
+    return next(e)
+  })
+
+  on('command.run', async ($, e, next) => {
+    commands += 1
+    try {
+      return await next(e)
+    } finally {
+      commands -= 1
+      commandAt = Date.now()
+    }
+  }).catch(($, e, next) => next(e))
 
   on('prompt.submit', async ($, e, next) => {
     const mine = staged

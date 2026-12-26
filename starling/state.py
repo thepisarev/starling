@@ -86,6 +86,9 @@ def _unstarted_attachment_receipt(state_root: Path, session_id: str, delivery_id
 
 
 class StateStore:
+    # Which conversation a session has open; the bridge supplies the real one.
+    conversation_of = staticmethod(lambda session_id: "")
+
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._path = path
@@ -354,6 +357,8 @@ class StateStore:
                 "next_download_at": "REAL NOT NULL DEFAULT 0", "completed_at": "REAL",
                 "signal_chat_id": "INTEGER", "receipt_message_id": "INTEGER",
                 "input_in_session_topic": "INTEGER NOT NULL DEFAULT 0",
+                # The conversation open when the owner wrote; "" is unknown.
+                "conversation": "TEXT NOT NULL DEFAULT ''",
                 "signal_signature": "TEXT NOT NULL DEFAULT ''",
                 "signal_legacy_quiet": "INTEGER NOT NULL DEFAULT 0",
                 "signal_dirty": "INTEGER NOT NULL DEFAULT 1",
@@ -1906,12 +1911,13 @@ class StateStore:
             batch_id = int(cursor.lastrowid)
         inserted = self._db.execute(
             "INSERT INTO attachment_queue(batch_id,session_id,path,label,caption,"
-            "telegram_message_id,media_group_id,created_at,file_id,update_id,inbox_only,kind,download_status,original_name,question_route,reply_to_message_id,input_in_session_topic) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "telegram_message_id,media_group_id,created_at,file_id,update_id,inbox_only,kind,download_status,original_name,question_route,reply_to_message_id,input_in_session_topic,conversation) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (batch_id, session_id, str(path), label, caption, telegram_message_id,
              media_group_id, current, file_id, update_id, int(inbox_only), kind,
              "pending" if file_id else "ready", original_name or label,
-             json.dumps(question_route, ensure_ascii=False) if question_route is not None else None, reply_to_message_id, int(input_in_session_topic)),
+             json.dumps(question_route, ensure_ascii=False) if question_route is not None else None, reply_to_message_id, int(input_in_session_topic),
+             self.conversation_of(session_id)),
         )
         self._db.execute(
             "UPDATE attachment_queue SET queue_order=(SELECT COALESCE(MAX(queue_order),0)+1 "
@@ -2074,6 +2080,19 @@ class StateStore:
             "SELECT * FROM attachment_queue WHERE session_id=? AND status IN ('pending','blocked','inserting','uncertain') "
             "AND removed=0 ORDER BY queue_order,id LIMIT 1", (session_id,))
         return rows[0] if rows else None
+
+    def conversation_items(self, session_id: str, conversation: str) -> list[dict]:
+        return self._attachment_rows(
+            "SELECT id,kind,label,caption FROM attachment_queue WHERE session_id=? AND conversation=? "
+            "AND status IN ('pending','blocked') AND removed=0 ORDER BY queue_order,id", (session_id, conversation))
+
+    def redirect_conversation(self, session_id: str, item_ids: list[int], conversation: str) -> None:
+        """The owner sends exactly these to exactly this conversation."""
+        with self._db:
+            self._db.executemany(
+                "UPDATE attachment_queue SET conversation=? WHERE session_id=? AND id=? "
+                "AND status IN ('pending','blocked') AND removed=0",
+                [(conversation, session_id, item_id) for item_id in item_ids])
 
     def attachment_queue_blocker(self, session_id: str) -> dict | None:
         head = self.attachment_queue_head(session_id)
@@ -2424,7 +2443,7 @@ class StateStore:
             delivery = self._attachment_rows(
                 "SELECT * FROM attachment_deliveries WHERE id=?", (first["delivery_id"],),
             )[0]
-            delivery["kind"] = first["kind"]
+            delivery["kind"], delivery["conversation"] = first["kind"], first["conversation"]
             return delivery if delivery["status"] == "pending" and (force or delivery["next_attempt_at"] <= current) else None
         batch = self._attachment_rows(
             "SELECT * FROM attachment_batches WHERE id=?", (first["batch_id"],),
@@ -2436,7 +2455,8 @@ class StateStore:
             if chosen and (first["kind"] == "control" or item["kind"] == "control"):
                 break
             if (item["status"] not in {"pending", "blocked"} or item["delivery_id"] or item["download_status"] != "ready" or item["inbox_only"] or item["question_route"] is not None
-                    or (not force and current < item["ready_at"])):
+                    or (not force and current < item["ready_at"])
+                    or item["conversation"] != first["conversation"]):
                 break
             part = _attachment_prompt(item)
             addition = len(part.encode("utf-8")) + (2 if parts else 0)
@@ -2470,7 +2490,7 @@ class StateStore:
                 [(delivery_id, item_id) for item_id in chosen],
             )
         delivery = self._attachment_rows("SELECT * FROM attachment_deliveries WHERE id=?", (delivery_id,))[0]
-        delivery["kind"] = first["kind"]
+        delivery["kind"], delivery["conversation"] = first["kind"], first["conversation"]
         return delivery
 
     def defer_control_delivery(self, delivery_id: str, error: str, delay: float = 2, *, blocked: bool = False) -> None:
@@ -2755,7 +2775,7 @@ class StateStore:
             # A resume changes only the process, never the owner's intended
             # destination (question, inbox, or prompt). Only an explicit
             # forward can convert a held answer or file into a new prompt.
-            redirect = "" if follow else "inbox_only=0,question_route=NULL,reply_to_message_id=NULL,"
+            redirect = "" if follow else "conversation='',inbox_only=0,question_route=NULL,reply_to_message_id=NULL,"
             for position, row in enumerate(rows, 1):
                 self._db.execute(
                     f"UPDATE attachment_queue SET session_id=?,queue_order=?,{redirect}"

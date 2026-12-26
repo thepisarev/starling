@@ -60,6 +60,20 @@ class Link:
     def busy(self) -> bool:
         return self.state.get("status") != "idle"
 
+    def can(self, operation: str) -> bool:
+        """An open session may still run an earlier mod."""
+        return operation in (self.state.get("can") or ())
+
+    @property
+    def running(self) -> bool:
+        return bool(self.state["running"]) if "running" in self.state else self.busy
+
+    @property
+    def own_menu(self) -> bool:
+        """A menu the person opened, not something Claude is asking."""
+        return (self.state.get("status") == "waiting" and self.state.get("waitingFor") == "dialog open"
+                and self.state.get("opener") == "person")
+
     def runs_under(self, ancestor: int) -> bool:
         """Is this Claude Code the given process or started by it?"""
         pid = int(self.state["pid"])

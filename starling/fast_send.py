@@ -505,7 +505,8 @@ class FastSender:
 
     # -- the delivery -----------------------------------------------------
 
-    def send(self, session_id: str, text: str, delivery_id: str) -> tuple[dict, dict]:
+    def send(self, session_id: str, text: str, delivery_id: str, *,
+             conversation: str = "") -> tuple[dict, dict]:
         """Returns the accepted receipt and the measured phase durations."""
         started = time.monotonic()
         payload = text.encode("utf-8")
@@ -542,14 +543,15 @@ class FastSender:
                         raise NotSent(tr('transport.lock_timeout')) from None
                     time.sleep(0.02)
             return self._send_locked(hook, session_id, text, payload, delivery_id, socket,
-                                     sessions, opened, marker_name, receipt_name, started)
+                                     sessions, opened, marker_name, receipt_name, started, conversation)
         finally:
             for descriptor in reversed(opened):
                 os.close(descriptor)
 
     def _send_locked(self, hook: Any, session_id: str, text: str, payload: bytes, delivery_id: str,
                      socket: Path, sessions: int, opened: list[int], marker_name: str,
-                     receipt_name: str, started: float) -> tuple[dict, dict]:
+                     receipt_name: str, started: float,
+                     conversation: str = "") -> tuple[dict, dict]:
         def exists(name: str, directory: int) -> bool:
             try:
                 os.stat(name, dir_fd=directory, follow_symlinks=False)
@@ -581,6 +583,9 @@ class FastSender:
             raise NotSent(tr('transport.pane_unknown'))
         link = Link.open(self.state_root, session_id)
         if link is not None:
+            # The mod compares this link's conversation once more as it takes the text.
+            if conversation and link.conversation != conversation:
+                raise NotSent(tr('bridge.queue.session_changed'))
             return self._send_linked(link, hook, session_id, text, payload, delivery_id,
                                      socket, receipts, receipt_name, started)
         try:

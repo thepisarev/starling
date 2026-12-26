@@ -491,6 +491,11 @@ def dispatch_bridge(payload: dict[str, object], event_name: str) -> int:
     payload["_bridge_event_id"] = event_id
     payload["_kzc_id"] = kzc_id
     payload["_created_at"] = time.time()
+    payload["_hook_pid"] = os.getpid()
+    try:
+        payload["_hook_start"] = Path("/proc/self/stat").read_text(errors="replace").rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        del payload["_hook_pid"]
     if event_name == "Stop":
         # This is turn provenance, not transcript time. Snapshot before event
         # publication so delayed Stops cannot finish a newer pending request.

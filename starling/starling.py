@@ -236,8 +236,9 @@ class StarlingClient:
         return data
 
     async def send(
-        self, session_id: str, text: str, *, delivery_id: str | None = None
+        self, session_id: str, text: str, *, delivery_id: str | None = None, conversation: str = "",
     ) -> None:
+        """conversation: the only one this text may enter; "" when it is not known."""
         if not text.strip():
             raise StarlingError(tr('transport.empty_prompt'))
         exact_delivery = delivery_id or secrets.token_hex(32)
@@ -252,7 +253,8 @@ class StarlingClient:
                     raise StarlingNotSent(tr('session_input_recovering'))
                 try:
                     _, timing = await asyncio.to_thread(
-                        self.fast.send, session_id, text, exact_delivery)
+                        self.fast.send, session_id, text, exact_delivery,
+                        **({"conversation": conversation} if conversation else {}))
                 except fast_send.Fallback as reason:
                     # Recovery and replays stay with the one proven owner.
                     logging.getLogger(__name__).warning(
@@ -274,6 +276,10 @@ class StarlingClient:
                                 timing["prepare"], timing["render"], timing["ack"],
                                 int(timing["extra_enters"]))
                     return
+            if conversation and self.fast is not None:
+                link = await asyncio.to_thread(self.fast.link, session_id)
+                if link is not None and link.conversation != conversation:
+                    raise StarlingNotSent(tr('bridge.queue.session_changed'))
             await self._run(
                 "send", "--delivery-id", exact_delivery, session_id,
                 stdin=text.encode("utf-8"), timeout=self.send_timeout,
