@@ -193,6 +193,11 @@ class LinkedSendTests(unittest.TestCase):
         return self.sender.outcome(SESSION, DELIVERY, text, time.time() - hours * 3600)
 
     def test_text_in_claudes_own_queue_waits_however_long_the_turn_is(self):
+        # A host that started minutes ago has no clock value from five hours before.
+        clock = time.monotonic_ns
+        up = patch.object(time, "monotonic_ns", lambda: clock() + 10 * 3600 * 10 ** 9)
+        up.start()
+        self.addCleanup(up.stop)
         mod, text = self.queued()
         self.assertEqual(self.outcome(text, hours=5), "waiting")
         path = self.state / "sessions" / "deliveries" / SESSION / f"{DELIVERY}.json"
