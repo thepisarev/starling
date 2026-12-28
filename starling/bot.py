@@ -4288,7 +4288,7 @@ class Bridge(LiveState):
     async def _adopt_late_acknowledgments(self, bot: Any, session_id: str, *, target: str = "") -> bool:
         """Settle late receipts. A failed check withholds permission to resend."""
         fast = getattr(self.starling, "fast", None) or self.receipt_reader
-        if not hasattr(fast, "adopt_late"):
+        if not hasattr(fast, "outcome"):
             return False
         checked = True
         settled = False
@@ -4299,29 +4299,32 @@ class Bridge(LiveState):
             # the paste, also after the queue followed a resume elsewhere.
             pasted_into = str(delivery.get("sent_session_id") or session_id)
             since = float(delivery.get("sent_at") or delivery.get("created_at") or 0)
-            try:
-                seq = await asyncio.to_thread(fast.adopt_late, pasted_into, delivery["id"],
-                                              str(delivery.get("prompt") or ""), since)
-            except Unproven:
-                if not str(delivery.get("last_error") or "").startswith(QUEUED_REASON):
-                    self.state.set_uncertain_reason(delivery["id"], QUEUED_REASON)
-                    settled = True
+            if self.state.is_control_delivery(delivery["id"]) and await self._settle_linked_control(
+                    bot, session_id, pasted_into, delivery):
+                settled = True
                 continue
+            prompt = str(delivery.get("prompt") or "")
+            try:
+                outcome = await asyncio.to_thread(fast.outcome, pasted_into, delivery["id"], prompt, since)
             except Exception:
                 checked = False
                 logger.warning("Late acknowledgment check failed", exc_info=True)
                 continue
-            if seq is not None and self.state.resolve_uncertain_attachment(delivery["id"], "delivered"):
-                logger.info("Uncertain send to %s confirmed late by hook row %s", session_id, seq)
-                settled = True
-            elif (seq is None and hasattr(fast, "withdrawn")
-                    and await asyncio.to_thread(fast.withdrawn, pasted_into, delivery["id"])
-                    and self.state.resolve_uncertain_attachment(delivery["id"], "resend")):
-                # The mod took the text back out of the box: proof, not a guess.
-                logger.info("Unsent text for %s was withdrawn; the queue sends it again", session_id)
-                settled = True
-            elif (seq is None and str(delivery.get("last_error") or "").startswith(QUEUED_REASON)
-                    and time.time() > since + LATE_ACK_SECONDS):
+            is_quiet = str(delivery.get("last_error") or "").startswith(QUEUED_REASON)
+            if outcome == "waiting":
+                if not is_quiet:
+                    self.state.set_uncertain_reason(delivery["id"], QUEUED_REASON)
+                    settled = True
+            elif outcome == "delivered":
+                if self.state.resolve_uncertain_attachment(delivery["id"], "delivered"):
+                    logger.info("Uncertain send to %s confirmed late", session_id)
+                    settled = True
+            elif outcome == "unsent":
+                # Proof, not a guess: the text never entered, so it goes again.
+                if self.state.resolve_uncertain_attachment(delivery["id"], "resend", proven=True):
+                    logger.info("Unsent text for %s goes again", session_id)
+                    settled = True
+            elif is_quiet and (outcome == "lost" or time.time() > since + LATE_ACK_SECONDS):
                 # Queued, but the hook never came: now it needs the owner's check.
                 self.state.set_uncertain_reason(delivery["id"], tr('bridge.queue.no_ack'))
                 settled = True
@@ -4329,6 +4332,26 @@ class Bridge(LiveState):
             await self._sync_delivery_signals(bot)
             await self._update_attachment_summaries(bot)
         return checked
+
+    async def _settle_linked_control(self, bot: Any, session_id: str, sent_to: str, delivery: dict) -> bool:
+        """The mod kept the result of a command whose bridge did not live to read it."""
+        fast = getattr(self.starling, "fast", None)
+        if bot is None or not hasattr(fast, "link_result"):
+            return False  # the pass at startup has nobody to tell; the next one has
+        answer = await asyncio.to_thread(fast.link_result, sent_to, delivery["id"])
+        if answer.get("phase") not in {"done", "refused", "failed"}:
+            return False
+        try:
+            payload = json.loads(delivery.get("prompt") or "")
+            kind, value = str(payload["kind"]), str(payload.get("value") or "")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return False
+        if not self.state.resolve_uncertain_attachment(delivery["id"], "delivered"):
+            return False
+        await asyncio.to_thread(fast.forget_link_result, sent_to, delivery["id"])
+        logger.info("Command /%s in %s settled by its saved result", kind, session_id)
+        await self._report_linked_control(bot, session_id, kind, value, answer)
+        return True
 
     async def _settle_repeatable_controls(self, bot: Any, session_id: str) -> bool:
         """Let the queue pass a /model or /effort whose proof never came.
@@ -7017,6 +7040,19 @@ class Bridge(LiveState):
         tui = info.get("tui") if isinstance(info, dict) and isinstance(info.get("tui"), dict) else {}
         return tui.get("class") == "ready"
 
+    async def _report_linked_control(self, bot: Any, session_id: str, kind: str, value: str, answer: dict) -> None:
+        name, phase = f"{kind} {value}".strip(), answer.get("phase")
+        if phase == "done" and kind == "compact":
+            return  # Pre/PostCompact hooks draw the compaction card with its numbers.
+        result = _redact_secrets(str(answer.get("text") or ""), self.config.telegram_bot_token).strip()
+        reason = str(answer.get("reason") or "")
+        text = (tr('bridge.control.link_done', command=name, result=f": {result[:300]}" if result else "")
+                if phase == "done" else tr('bridge.control.link_failed', command=name, reason=reason[:300]))
+        try:
+            await self._session_send(bot, session_id, bot.send_message, chat_id=self.state.owner_chat(), text=text)
+        except TelegramError:
+            logger.warning("Control notice failed in %s", session_id, exc_info=True)
+
     async def _deliver_linked_control(self, delivery: dict, bot: Any) -> bool:
         """Run the command inside Claude Code. False: this session has no link."""
         session_id, delivery_id = delivery["session_id"], delivery["id"]
@@ -7033,7 +7069,7 @@ class Bridge(LiveState):
             return False
 
         def wait(reason: str) -> None:
-            self.state.defer_control_delivery(delivery_id, reason, delay=3)
+            self.state.defer_control_delivery(delivery_id, reason, delay=2)
             self.state.let_messages_pass(delivery_id)
 
         if delivery.get("conversation") and link.conversation != delivery["conversation"]:
@@ -7042,8 +7078,15 @@ class Bridge(LiveState):
         if self._compact_in_progress(session_id):
             wait(tr('bridge.control.compacting'))
             return True
-        if kind == "compact" and link.busy:
+        if kind == "compact" and link.running:
             wait(tr('bridge.control.waits_for_idle'))
+            if not delivery["attempts"]:
+                # Once, at the start of the wait: silence looks like a lost command.
+                try:
+                    await self._session_send(bot, session_id, bot.send_message, chat_id=self.state.owner_chat(),
+                                             text=tr('bridge.control.waits_for_idle'))
+                except TelegramError:
+                    logger.warning("Control notice failed in %s", session_id, exc_info=True)
             return True
         info = (self.live_owners or {}).get(session_id) or {}
         before = self._snapshot_for_info(info) if info else None
@@ -7078,20 +7121,11 @@ class Bridge(LiveState):
             self.state.finish_attachment_delivery(
                 delivery_id, tr('bridge.control.check_context'), session_id=session_id, uncertain=True)
             return True
-        link.forget(delivery_id)
+        # The saved result goes only after the queue has recorded it.
         self.state.finish_attachment_delivery(delivery_id, session_id=session_id)
-        name = f"{kind} {value}".strip()
+        link.forget(delivery_id)
         logger.info("Command /%s in %s: %s in %.2fs", kind, session_id, phase, time.time() - started)
-        try:
-            if phase == "done" and kind == "compact":
-                # Pre/PostCompact hooks draw the compaction card with its numbers.
-                return True
-            result = _redact_secrets(str(answer.get("text") or ""), self.config.telegram_bot_token).strip()
-            text = (tr('bridge.control.link_done', command=name, result=f": {result[:300]}" if result else "")
-                    if phase == "done" else tr('bridge.control.link_failed', command=name, reason=reason[:300]))
-            await self._session_send(bot, session_id, bot.send_message, chat_id=self.state.owner_chat(), text=text)
-        except TelegramError:
-            logger.warning("Control notice failed for delivery %s", delivery_id, exc_info=True)
+        await self._report_linked_control(bot, session_id, kind, value, answer)
         return True
 
     async def _deliver_control(self, delivery: dict, bot: Any) -> None:

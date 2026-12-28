@@ -23,11 +23,16 @@ from .i18n import CATALOGS, tr
 # How long a queued command waits for Claude's turn without a visible card.
 CLAUDE_WORKING_QUIET_SECONDS = 15 * 60
 ATTACHMENT_PROMPT_BYTES = 64 * 1024
+# A large photo takes seconds; an album never waits longer for a stuck one.
+ALBUM_WAIT_SECONDS = 30.0
 # Pre-send refusals that only mean "Claude is mid-turn right now".
 CLAUDE_WORKING_REFUSALS = (
     "bridge.control.busy", "bridge.control.pending_reply",
     "bridge.control.state_changed", "bridge.control.tui_busy",
+    "bridge.control.waits_for_idle",
 )
+#: Asking the mod costs one small file, and the pause between two turns may last seconds.
+LINK_WAIT_SECONDS = 2.0
 
 
 def _attachment_prompt(item: dict) -> str:
@@ -2176,6 +2181,11 @@ class StateStore:
                 row = self._db.execute("SELECT media_group_id,updated_at,created_at FROM attachment_batches WHERE id=?",
                                        (item["batch_id"],)).fetchone()
                 due = min(row[1] + 0.3, row[2] + 1.0) if row[0] and item["kind"] != "text" else current
+                if row[0] and current < row[2] + ALBUM_WAIT_SECONDS and self._db.execute(
+                        "SELECT 1 FROM attachment_queue WHERE batch_id=? AND media_group_id=? AND removed=0 "
+                        "AND download_status='pending' AND status IN ('pending','blocked') LIMIT 1",
+                        (item["batch_id"], item["media_group_id"])).fetchone():
+                    due = max(due, current + 0.3)
                 deadlines.append(max(current, due))
         elif item and item["status"] == "uncertain" and item["delivery_id"]:
             # A late hook can resolve even a lone interrupted insertion.
@@ -2450,9 +2460,17 @@ class StateStore:
         )[0]
         if not force and current < first["ready_at"]:
             return None
+        # An album is one message: a part still being downloaded holds the rest.
+        waiting_albums = set() if force else {
+            item["media_group_id"] for item in items
+            if item["media_group_id"] and item["download_status"] == "pending"
+            and current < item["created_at"] + ALBUM_WAIT_SECONDS}
+        if first["media_group_id"] in waiting_albums:
+            return None
         chosen, parts, size = [], [], 0
         for item in items:
-            if chosen and (first["kind"] == "control" or item["kind"] == "control"):
+            if chosen and (first["kind"] == "control" or item["kind"] == "control"
+                           or item["media_group_id"] in waiting_albums):
                 break
             if (item["status"] not in {"pending", "blocked"} or item["delivery_id"] or item["download_status"] != "ready" or item["inbox_only"] or item["question_route"] is not None
                     or (not force and current < item["ready_at"])
@@ -2570,7 +2588,8 @@ class StateStore:
             if not changed.rowcount:
                 return
             terminal = outcome in {"uncertain", "failed", "delivered"}
-            delay = min(3.0 if owner_wait else 10.0 if turn_wait else 60.0, retry_delay * 2 ** min(max(attempts - 1, 0), 7))
+            link_wait = any(CATALOGS[language]["bridge.control.waits_for_idle"] == error for language in CATALOGS)
+            delay = min(LINK_WAIT_SECONDS if link_wait else 3.0 if owner_wait else 10.0 if turn_wait else 60.0, retry_delay * 2 ** min(max(attempts - 1, 0), 7))
             self._db.execute(
                 "UPDATE attachment_deliveries SET status=?,last_error=?,next_attempt_at=?,attempts=? "
                 "WHERE id=? AND status='pending'",
@@ -2629,12 +2648,16 @@ class StateStore:
                 (delivery_id,),
             )
 
-    def resolve_uncertain_attachment(self, delivery_id: str, choice: str) -> str | None:
-        """Resolve one frozen receipt atomically; every stale card is a no-op."""
+    def resolve_uncertain_attachment(self, delivery_id: str, choice: str, *, proven: bool = False) -> str | None:
+        """Resolve one frozen receipt atomically; every stale card is a no-op.
+
+        A queued text is never sent again on a button press, only on proof that
+        it did not enter.
+        """
         if choice not in {"resend", "delivered", "remove"}:
             return None
         with self._db:
-            if choice == "resend" and self._db.execute(
+            if choice == "resend" and not proven and self._db.execute(
                 "SELECT 1 FROM attachment_deliveries WHERE id=? AND substr(last_error,1,?)=?",
                 (delivery_id, len(QUEUED_REASON), QUEUED_REASON),
             ).fetchone():

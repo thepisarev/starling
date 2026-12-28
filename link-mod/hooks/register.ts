@@ -4,6 +4,10 @@ import type { Register } from 'claude-code'
 const VERSION = 1
 const WITHDRAW_AFTER_MS = 3000
 const SETTLE_MS = 300
+// How long one prompt may take to enter before the next text goes into the box.
+const ENTRY_MS = 4000
+// A quiet session this long has taken everything out of Claude Code's own queue.
+const QUIET_MS = 3000
 const SHOWN_MS = 1000
 const HEARTBEAT_MS = 15000
 const POLL_MS = 5000
@@ -42,9 +46,19 @@ let publishing: Promise<void> | undefined
 let isStale = false
 let draining = false
 let again = false
+// The submit hook only marks a text; the loops outside it write the answer. An
+// interrupt aborts the hook together with everything it still has to write.
+type Ours = { id: string; text: string; conversation: string; submitted: boolean; mixed: boolean; refusal?: string }
 // The one text of ours that may be in the box: set before the fill, cleared
 // by its submission or by its withdrawal.
-let staged: { id: string; text: string; submitted: boolean; mixed: boolean } | undefined
+let staged: Ours | undefined
+// Texts that left the box while Claude Code was still taking the prompt before
+// them. It keeps such a text in its own queue and raises `prompt.submit` only
+// when the queue reaches it, at the end of the turn at the latest.
+let queued: Ours[] = []
+// Prompts between the submit key and their entry into the session.
+let entering = 0
+let changedAt = 0
 
 // The box drops outer blank space when it submits.
 // Claude Code also escapes its own paste tag inside a prompt: "<\\pasted_content".
@@ -71,7 +85,7 @@ async function writeFile($: any, name: string, value: object) {
 }
 
 async function answer($: any, id: string, phase: string, extra: object = {}) {
-  await writeFile($, `out/${id}.json`, { id, phase, conversation: await $.session.id(), at: Date.now(), ...extra })
+  await writeFile($, `out/${id}.json`, { id, phase, pid, conversation: await $.session.id(), at: Date.now(), ...extra })
 }
 
 // One writer at a time: two overlapping ones could leave the older state on top.
@@ -127,21 +141,51 @@ async function aside($: any, request: Request) {
   }
 }
 
+const isMarked = (mine: Ours) => mine.submitted || mine.mixed || mine.refusal !== undefined
+
+async function report($: any, mine: Ours) {
+  if (mine.refusal !== undefined) return answer($, mine.id, 'refused', { reason: mine.refusal })
+  await answer($, mine.id, mine.submitted ? 'submitted' : 'mixed')
+  // Another hook refused the prompt while this was being written.
+  if (mine.refusal !== undefined) await answer($, mine.id, 'refused', { reason: mine.refusal })
+}
+
+// Texts in Claude Code's own queue: report those that entered; once the session
+// is quiet the queue is empty, and what never entered was taken out of it.
+async function settleQueued($: any) {
+  const isQuiet = !staged && !entering && !isRunning && status.status === 'idle' && Date.now() - changedAt > QUIET_MS
+  for (const mine of [...queued]) {
+    if (!isMarked(mine) && !isQuiet) continue
+    const box = (await $.prompt.read()).text
+    queued = queued.filter(other => other !== mine)
+    // The words in the box may be a person's own: never erased, never sent by us.
+    if (!isMarked(mine) && !plain(box).includes(plain(mine.text))) await answer($, mine.id, 'lost')
+    else await report($, mine)
+  }
+}
+
 async function send($: any, request: Request) {
   const text = request.text ?? ''
+  // Claude Code reports a submission late, or not until the turn ends, when
+  // the prompt before it is still entering.
+  for (let waited = 0; entering && waited < ENTRY_MS; waited += 50) await $.clock.sleep(50)
+  if (entering) return answer($, request.id, 'refused', { reason: 'busy' })
+  const conversation = await $.session.id()
+  if (request.conversation && request.conversation !== conversation)
+    return answer($, request.id, 'refused', { reason: 'conversation' })
   const before = (await $.prompt.read()).text
   if (before.trim() !== '') return answer($, request.id, 'refused', { reason: 'draft' })
-  staged = { id: request.id, text, submitted: false, mixed: false }
+  staged = { id: request.id, text, conversation, submitted: false, mixed: false }
   const mine = staged
   const filled = await $.prompt.fill({ text, mode: 'insert' })
   // The box redraws a moment after the fill resolves, later for a long text.
   let shown = (await $.prompt.read()).text
-  for (let waited = 0; !mine.submitted && !shows(shown, text) && waited < SHOWN_MS; waited += 50) {
+  for (let waited = 0; !isMarked(mine) && !shows(shown, text) && waited < SHOWN_MS; waited += 50) {
     await $.clock.sleep(50)
     shown = (await $.prompt.read()).text
   }
   // A person's own Enter can be faster than this look at the box.
-  if (mine.submitted || mine.mixed) return
+  if (isMarked(mine)) return report($, mine)
   if (shown.trim() === '') {
     staged = undefined
     return answer($, request.id, 'refused', { reason: filled.refusal ?? 'dialog' })
@@ -152,23 +196,33 @@ async function send($: any, request: Request) {
     staged = undefined
     return answer($, request.id, 'mixed')
   }
-  await answer($, request.id, 'filled')
+  await answer($, request.id, 'filled', { text })
   // The bridge presses the submit key now. If it died, or the key was lost,
   // take the text back: an empty box proves that nothing was sent.
   const deadline = Date.now() + WITHDRAW_AFTER_MS
-  while (!mine.submitted && !mine.mixed && Date.now() < deadline) await $.clock.sleep(100)
+  while (!isMarked(mine) && Date.now() < deadline) await $.clock.sleep(100)
   for (;;) {
+    if (isMarked(mine)) return report($, mine)
     // Two equal looks: nobody is typing into the box right now.
     const first = (await $.prompt.read()).text
     await $.clock.sleep(SETTLE_MS)
     const left = (await $.prompt.read()).text
-    if (mine.submitted || mine.mixed) return
+    if (isMarked(mine)) return report($, mine)
     if (first !== left) continue
+    if (left.trim() === '') {
+      // Nobody types an empty box: the key worked and the text is in Claude
+      // Code's own queue.
+      await answer($, request.id, 'queued', { text })
+      if (isMarked(mine)) return report($, mine)
+      queued.push(mine)
+      staged = undefined
+      return
+    }
     const ours = shows(left, text)
     // A dialog that opened over the box refuses the fill: wait it out.
     const isTaken = !ours || (await $.prompt.fill({ text: '', mode: 'replace' })).isFilled
     await $.clock.sleep(SETTLE_MS)
-    if (mine.submitted || mine.mixed) return
+    if (isMarked(mine)) return report($, mine)
     if (isTaken) {
       staged = undefined
       return answer($, request.id, ours ? 'withdrawn' : 'mixed')
@@ -191,7 +245,14 @@ async function command($: any, request: Request) {
     const { text } = await $.command.run({ command: 'effort', args: value })
     return answer($, request.id, 'done', { text: text ?? '' })
   }
-  const result = await $.session.compact(value ? { instructions: value } : {})
+  let result
+  try {
+    result = await $.session.compact(value ? { instructions: value } : {})
+  } catch (error) {
+    // A turn began in between: nothing was compacted, the bridge asks again.
+    if (isRunning) return answer($, request.id, 'refused', { reason: 'busy' })
+    throw error
+  }
   if (result.skip) return answer($, request.id, 'refused', { reason: result.skip })
   return answer($, request.id, 'done', { text: '' })
 }
@@ -216,8 +277,9 @@ async function handle($: any, name: string) {
   // Not awaited: it touches neither the box nor the turn, and takes seconds.
   if (request.op === 'aside') return void aside($, request)
   if (status.status === 'waiting') return answer($, request.id, 'refused', { reason: 'dialog' })
-  if (request.op === 'compact' && status.status !== 'idle')
-    return answer($, request.id, 'refused', { reason: 'busy' })
+  // Only a turn is in the way. The session status also says "busy" while helpers
+  // work in the background, for many minutes after the turn has ended.
+  if (request.op === 'compact' && isRunning) return answer($, request.id, 'refused', { reason: 'busy' })
   try {
     await (request.op === 'send' ? send($, request) : command($, request))
   } catch (error: any) {
@@ -243,7 +305,8 @@ async function drain($: any) {
 // The bridge deletes a result it has read; one written after that stays.
 async function prune($: any) {
   for (const file of await $.fs.list(`${dir}/out`))
-    if (file.kind === 'file' && Date.now() - file.mtimeMs > KEEP_MS) await $.fs.remove(`${dir}/out/${file.name}`)
+    if (file.kind === 'file' && Date.now() - file.mtimeMs > KEEP_MS
+      && !queued.some(mine => file.name === `${mine.id}.json`)) await $.fs.remove(`${dir}/out/${file.name}`)
 }
 
 // Another live session that holds this conversation, by its own report.
@@ -275,15 +338,25 @@ export const register: Register = on => {
     dir = `${root}/link/${session}`
     pid = Number(parent)
     await $.process.run(['mkdir', '-p', '-m', '700', `${root}/link`, dir, `${dir}/in`, `${dir}/out`, `${dir}/claimed`])
-    // A claim left by a lost process may have reached the box or not.
+    // What an earlier process left open died with its box and its queue. After a
+    // reload of this module the process, its box and its queue are the same.
     for (const file of await $.fs.list(`${dir}/claimed`)) {
-      await answer($, file.name.replace(/\.json$/, ''), 'unknown')
+      await answer($, file.name.replace(/\.json$/, ''), 'lost')
       await $.fs.remove(`${dir}/claimed/${file.name}`)
+    }
+    for (const file of await $.fs.list(`${dir}/out`)) {
+      if (!/^[0-9a-f]{64}\.json$/.test(file.name)) continue
+      const row = JSON.parse(await $.fs.read(`${dir}/out/${file.name}`))
+      if (row.phase !== 'queued' && row.phase !== 'filled') continue
+      if (row.pid !== pid) await answer($, row.id, row.pid ? 'lost' : 'unknown')
+      else if (!queued.some(mine => mine.id === row.id))
+        queued.push({ id: row.id, text: row.text, conversation: row.conversation, submitted: false, mixed: false })
     }
     status = (await $.session.info()).state ?? status
     await publish($)
     $.clock.every(HEARTBEAT_MS, () => publish($))
     $.clock.every(POLL_MS, () => drain($))
+    $.clock.every(POLL_MS, () => settleQueued($))
     $.clock.every(PRUNE_MS, () => prune($))
     void prune($).catch(() => undefined)
     void listen($).catch(() => undefined)
@@ -299,6 +372,7 @@ export const register: Register = on => {
     }
     if (status.waitingFor && status.waitingFor !== e.waitingFor) settled[status.waitingFor] = Date.now()
     status = { status: e.status, ...(e.waitingFor ? { waitingFor: e.waitingFor } : {}) }
+    changedAt = Date.now()
     if (dir) void publish($).catch(() => undefined)
     return next(e)
   })
@@ -321,7 +395,7 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     if (!e.agentId) {
       isRunning = false
-      turnEndedAt = Date.now()
+      turnEndedAt = changedAt = Date.now()
       if (dir) void publish($).catch(() => undefined)
     }
     return next(e)
@@ -338,29 +412,64 @@ export const register: Register = on => {
   }).catch(($, e, next) => next(e))
 
   on('prompt.submit', async ($, e, next) => {
+    if (e.origin.kind !== 'composer') return next(e)
+    const enter = async () => {
+      entering += 1
+      // An interrupt may leave `next` without an answer.
+      const release = $.clock.sleep(ENTRY_MS)
+      let isEntered = false
+      const leave = () => { if (!isEntered) { isEntered = true; entering -= 1 } }
+      void release.then(leave).catch(leave)
+      try { return await next(e) } finally { leave() }
+    }
+    if (!staged || !same(staged.text, e.text)) {
+      // Claude Code may submit several queued prompts as one.
+      const lines = (text: string) => `\n${plain(text)}\n`
+      const held = queued.filter(other => !isMarked(other) && lines(e.text).includes(lines(other.text)))
+      if (held.length) {
+        const conversation = await $.session.id()
+        if (held.some(other => other.conversation !== conversation && same(other.text, e.text))) {
+          for (const other of held) other.refusal = 'conversation'
+          return { drop: 'This Telegram message was meant for another conversation.' }
+        }
+        for (const other of held) other.submitted = true
+        const result = await enter()
+        // Another hook refused the prompt: it did not enter after all.
+        if (result.drop !== undefined) for (const other of held) {
+          other.refusal = result.drop
+          await answer($, other.id, 'refused', { reason: result.drop })
+        }
+        return result
+      }
+    }
     const mine = staged
-    if (!mine || e.origin.kind !== 'composer') return next(e)
+    if (!mine) return enter()
     if (!same(e.text, mine.text)) {
-      if (!plain(e.text).includes(plain(mine.text))) return next(e)
+      if (!plain(e.text).includes(plain(mine.text))) return enter()
       // A person typed into our text just before the key. Their words are not
       // finished: give the box back as it was, and let their own Enter send it.
       mine.mixed = true
       staged = undefined
-      void answer($, mine.id, 'mixed').catch(() => undefined)
       const draft = e.text
-      void $.clock.sleep(50).then(() => $.prompt.fill({ text: draft, mode: 'replace' })).catch(() => undefined)
+      void $.clock.sleep(50).then(async () => {
+        // Whatever they have typed since then stays after it.
+        const typed = (await $.prompt.read()).text
+        await $.prompt.fill({ text: draft + typed, mode: 'replace' })
+      }).catch(() => undefined)
       return { drop: 'A Telegram message arrived while you were typing. Nothing was sent; press Enter to send the box.' }
+    }
+    if (mine.conversation !== await $.session.id()) {
+      staged = undefined
+      mine.refusal = 'conversation'
+      return { drop: 'This Telegram message was meant for another conversation.' }
     }
     mine.submitted = true
     staged = undefined
-    const result = await next(e)
-    try {
-      await answer($, mine.id, result.drop === undefined ? 'submitted' : 'refused', {
-        reason: result.drop, turn: e.turnId ?? '',
-      })
-    } catch {
-      // An interrupt can abort the write. The prompt itself has entered, and
-      // the bridge finds it in the prompt journal.
+    const result = await enter()
+    // Another hook refused the prompt: it did not enter after all.
+    if (result.drop !== undefined) {
+      mine.refusal = result.drop
+      await answer($, mine.id, 'refused', { reason: result.drop })
     }
     return result
   }).catch(($, e, next) => next(e))

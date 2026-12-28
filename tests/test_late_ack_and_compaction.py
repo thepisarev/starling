@@ -11,9 +11,19 @@ from unittest.mock import Mock, patch
 
 from bridge_paths import bridge_script
 import test_attachment_queue as fixtures
-from starling.fast_send import FastSender
+from starling.fast_send import FastSender, Unproven
 from starling.i18n import tr
 from starling.starling import StarlingError
+
+
+def judge(late):
+    """A sender whose verdict rests on the prompt journal alone."""
+    def outcome(*args):
+        try:
+            return "" if late(*args) is None else "delivered"
+        except Unproven:
+            return "waiting"
+    return Mock(spec=["adopt_late", "outcome"], adopt_late=late, outcome=outcome)
 
 
 class FastClock:
@@ -116,7 +126,7 @@ class LateAckAndCompactionTests(unittest.IsolatedAsyncioTestCase):
         await self.drain()
         self.assertEqual(self.items()[1]["status"], "pending")  # behind the card
         late = Mock(return_value=7)
-        self.bridge.starling.fast = Mock(adopt_late=late)
+        self.bridge.starling.fast = judge(late)
         await self.drain()
         late.assert_called()
         self.assertEqual(self.items()[0]["status"], "delivered")
@@ -193,7 +203,7 @@ class LateAckAndCompactionTests(unittest.IsolatedAsyncioTestCase):
 
         self.starling.send = unproven
         await self.drain()
-        self.bridge.starling.fast = Mock(adopt_late=Mock(return_value=None))
+        self.bridge.starling.fast = judge(Mock(return_value=None))
         await self.drain()
         self.assertEqual(self.items()[0]["status"], "uncertain")
 
@@ -215,7 +225,7 @@ class LateAckAndCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(shown.needs_card)
         self.assertIn("в очереди Claude", shown.receipt_text)
         self.assertIsNotNone(self.bridge.state.attachment_next_wake("s-one"))
-        self.bridge.starling.fast = Mock(adopt_late=Mock(return_value=9))
+        self.bridge.starling.fast = judge(Mock(return_value=9))
         await self.bridge._process_attachment_queue(self.application, session_id="s-one", force=False)
         self.assertEqual(self.items()[0]["status"], "delivered")
 
@@ -231,7 +241,7 @@ class LateAckAndCompactionTests(unittest.IsolatedAsyncioTestCase):
         delivery = self.bridge.state.uncertain_session_deliveries("s-one")[0]
         self.bridge.state._db.execute("UPDATE attachment_deliveries SET sent_at=? WHERE id=?",
                                       (time.time() - 3600, delivery["id"]))
-        self.bridge.starling.fast = Mock(adopt_late=Mock(return_value=None))
+        self.bridge.starling.fast = judge(Mock(return_value=None))
         # The session's own timer pass, as attachment_next_wake schedules it.
         await self.bridge._process_attachment_queue(self.application, session_id="s-one", force=False)
         item = self.items()[0]
@@ -306,7 +316,7 @@ class LateAckAndCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(state.start_attachment_delivery(key))
         state.recover_attachment_insertions()
         state.reassign_attachments("s-one", "s-two", title="same conversation", follow=True)
-        fast = self.bridge.starling.fast = Mock(adopt_late=Mock(return_value=7))
+        fast = self.bridge.starling.fast = judge(Mock(return_value=7))
         await self.bridge._attachment_action(self.update(), "attachment_resolve",
                                              {"delivery_id": key, "choice": "resend"})
         self.assertEqual(fast.adopt_late.call_args.args[:2], ("s-one", key))
@@ -352,14 +362,13 @@ class LateAckAndCompactionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_interrupted_queued_hint_survives_restart_until_hook(self):
         from starling.delivery import QUEUED_REASON
-        from starling.fast_send import Unproven
         state = self.bridge.state
         state.enqueue_attachment_text("s-one", "подожди")
         delivery = state.prepare_attachment_delivery("s-one", force=True)
         key = delivery["id"]
         self.assertTrue(state.start_attachment_delivery(key))
         state.recover_attachment_insertions()
-        self.bridge.starling.fast = Mock(adopt_late=Mock(side_effect=[Unproven(QUEUED_REASON), 7]))
+        self.bridge.starling.fast = judge(Mock(side_effect=[Unproven(QUEUED_REASON), 7]))
         await self.bridge._adopt_late_acknowledgments(None, "s-one")
         self.assertEqual(self.items()[0]["last_error"], QUEUED_REASON)
         self.assertIsNone(state.resolve_uncertain_attachment(key, "resend"))

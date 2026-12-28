@@ -491,7 +491,11 @@ class AttachmentQueueTests(unittest.IsolatedAsyncioTestCase):
             try:
                 await asyncio.wait_for(entered.wait(), 2)
                 self.assertFalse(delivered.is_set())
+                # An album is one message, but a stuck part holds it only so long.
                 clock[0] = 1000.4
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(delivered.wait()), 0.8)
+                clock[0] = 1031
                 await asyncio.wait_for(delivered.wait(), 3)
                 self.assertFalse(release.is_set())
             finally:

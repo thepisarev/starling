@@ -134,7 +134,8 @@ class QueueFollowsConversationTests(unittest.IsolatedAsyncioTestCase):
             return 9 if session_id == "s-one" else None
 
         self.restart_as("s-new")
-        self.bridge.starling.fast = Mock(adopt_late=adopt_late)
+        self.bridge.starling.fast = Mock(spec=["outcome"], outcome=lambda *args: (
+            "" if adopt_late(*args) is None else "delivered"))
         await self.drain()
         # 08.12: starling confirms s-one stopped, so the first poll is not held.
         # The uncertain paste is still looked up where it went before the

@@ -30,7 +30,7 @@ from typing import Any
 from .delivery import LATE_ACK_SECONDS, QUEUED_REASON
 from .history import encoded_project_dir
 from .i18n import tr
-from .link import SUBMIT_KEYS, Link, LinkLost
+from .link import FINAL, SUBMIT_KEYS, Link, LinkLost
 
 
 class NotSent(Exception):
@@ -62,6 +62,8 @@ NUMBERED_CHOICE = re.compile(r"❯[\s ]*[0-9]+\.")
 CHIP = "[Pasted text"
 MAX_PROMPT_BYTES = 131072
 ACCEPT_NS = 12_000_000_000
+# The mod settles a text in a few seconds, and so do the hooks around a prompt.
+ENTERED_SECONDS = 60.0
 
 
 def _visible_with_dim(line: str) -> tuple[str, list[bool]]:
@@ -313,10 +315,16 @@ class FastSender:
                 base = rows[-1]["seq"] if rows else 0
         except Exception:
             raise NotSent(tr('transport.journal_unavailable')) from None
+        wall, mono = time.time(), time.monotonic_ns()
+        window = dict(paste_wall=wall, paste_mono=mono, enter_wall=wall, enter_mono=mono,
+                      until_wall=wall + ACCEPT_NS / 1e9, until_mono=mono + ACCEPT_NS,
+                      conversation=link.conversation)
         receipt = {"session_id": session_id, "delivery_id": delivery_id, "transport": "link",
                    "payload_sha256": hashlib.sha256(payload).hexdigest(), "phase": "pasting",
-                   "accepted": False, "enter_attempted": False, "pre_marker": {}, "post_marker": None,
-                   "prompt_base": base, "prompt_sha256": digest, "claude_session_id": link.conversation}
+                   # A person's own Enter may beat our key, so the attempt starts here.
+                   "accepted": False, "enter_attempted": True, "pre_marker": {}, "post_marker": None,
+                   "prompt_base": base, "prompt_sha256": digest, "claude_session_id": link.conversation,
+                   "prompt_window": window}
 
         def refuse(answer: dict) -> NotSent:
             """The mod proved that nothing entered: the delivery is unstarted again."""
@@ -335,29 +343,28 @@ class FastSender:
             raise NotSent(tr('transport.records_unwritable', error=error)) from None
         try:
             answer = link.request(delivery_id, "send", text=linked)
-        except (LinkLost, OSError) as error:
-            raise Unproven(tr('transport.enter_incomplete', error=error)) from None
-        if answer["phase"] in {"refused", "withdrawn"}:
+        except (LinkLost, OSError):
+            raise Unproven(QUEUED_REASON) from None  # outcome() settles it
+        if answer["phase"] in {"refused", "withdrawn", "lost"}:
             raise refuse(answer)
-        if answer["phase"] != "filled":
+        if answer["phase"] in {"mixed", "failed", "unknown"}:
             raise Unproven(tr('transport.link_mixed'))
+        if answer.get("conversation", link.conversation) != link.conversation:
+            raise Unproven(QUEUED_REASON)  # no key: the mod takes the text back
         filled = time.monotonic()
         self.before_enter()
-        wall, mono = time.time(), time.monotonic_ns()
-        window = dict(paste_wall=wall, paste_mono=mono, enter_wall=wall, enter_mono=mono,
-                      until_wall=wall + ACCEPT_NS / 1e9, until_mono=mono + ACCEPT_NS,
-                      conversation=link.conversation)
-        try:
-            receipt.update(prompt_window=window, enter_attempted=True)
-            self._persist(receipts, receipt_name, receipt)
-            self._tmux(socket, "send-keys", "-t", pane, *SUBMIT_KEYS)
-        except (OSError, subprocess.TimeoutExpired):
-            # The key may be lost; the mod takes the text back and says so.
-            pass
+        if answer["phase"] == "filled":
+            try:
+                self._tmux(socket, "send-keys", "-t", pane, *SUBMIT_KEYS)
+            except (OSError, subprocess.TimeoutExpired):
+                # The key may be lost; the mod takes the text back and says so.
+                pass
+        pressed = time.monotonic_ns()
+        window = {**window, "enter_mono": pressed, "until_mono": pressed + ACCEPT_NS}
         ack: dict = {}
         submitted_at = None
         while time.monotonic_ns() < window["until_mono"]:
-            answer = link.finish(delivery_id, 0)
+            answer = link.result(delivery_id)
             try:
                 ack = hook.claim_prompt(session_id, delivery_id, base, link.conversation, digest, window)
             except Exception:
@@ -365,22 +372,20 @@ class FastSender:
             if ack.get("ack_source") == "UserPromptSubmit" and type(ack.get("ack_seq")) is int:
                 break
             ack = {}
-            if answer.get("phase") in {"withdrawn", "refused"}:
+            if answer.get("phase") in {"withdrawn", "refused", "lost"}:
                 raise refuse(answer)
             if answer.get("phase") == "submitted":
                 submitted_at = submitted_at or time.monotonic()
                 if time.monotonic() - submitted_at > 2:
                     break
-            elif answer:
+            elif answer.get("phase") == "queued" or answer.get("phase") in FINAL:
                 break
             time.sleep(0.02)
         if not ack:
-            if submitted_at is not None:
-                # Claude Code took the prompt; its hook reports when the turn does.
-                receipt["queue_hint"] = True
-                self._persist(receipts, receipt_name, receipt)
-                raise Unproven(QUEUED_REASON)
-            raise Unproven(tr('transport.link_mixed') if answer else tr('bridge.queue.no_ack'))
+            if answer.get("phase") in {"mixed", "failed", "unknown"}:
+                raise Unproven(tr('transport.link_mixed'))
+            # Claude Code holds the prompt, or the mod is late: outcome() settles it.
+            raise Unproven(QUEUED_REASON)
         receipt.update(ack, phase="accepted", accepted=True, post_marker={})
         self._persist(receipts, receipt_name, receipt)
         link.forget(delivery_id)
@@ -391,12 +396,59 @@ class FastSender:
     def link(self, session_id: str) -> Link | None:
         return Link.open(self.state_root, session_id)
 
+    def link_result(self, session_id: str, delivery_id: str) -> dict[str, Any]:
+        """What the mod last said about this request."""
+        if not SESSION_ID.fullmatch(session_id) or not DELIVERY_ID.fullmatch(delivery_id):
+            return {}
+        return Link(self.state_root / "link" / session_id, {}).result(delivery_id)
+
+    def forget_link_result(self, session_id: str, delivery_id: str) -> None:
+        if SESSION_ID.fullmatch(session_id) and DELIVERY_ID.fullmatch(delivery_id):
+            Link(self.state_root / "link" / session_id, {}).forget(delivery_id)
+
     def withdrawn(self, session_id: str, delivery_id: str) -> bool:
         """Did the mod take this unsettled text back after all?"""
-        if not SESSION_ID.fullmatch(session_id) or not DELIVERY_ID.fullmatch(delivery_id):
+        return self.link_result(session_id, delivery_id).get("phase") in {"withdrawn", "refused"}
+
+    def _process_gone(self, session_id: str) -> bool:
+        """The Claude Code that held this link has ended, with its box and its queue."""
+        try:
+            pid = int(json.loads((self.state_root / "link" / session_id / "state.json").read_text())["pid"])
+            return not Path(f"/proc/{pid}").exists()
+        except (OSError, ValueError, KeyError, TypeError):
             return False
-        directory = self.state_root / "link" / session_id
-        return Link(directory, {}).result(delivery_id).get("phase") in {"withdrawn", "refused"}
+
+    def outcome(self, session_id: str, delivery_id: str, text: str, since: float) -> str:
+        """What became of an unsettled text, from every fact there is.
+
+        delivered | unsent | waiting | lost (only the owner can tell) | "" (a paste
+        without the mod: the caller keeps its own window). A clock starts another
+        look; it never decides while a fact may still come.
+        """
+        try:
+            if self.adopt_late(session_id, delivery_id, text, since) is not None:
+                return "delivered"
+        except Unproven:
+            return "waiting"
+        receipt = self._receipt(session_id, delivery_id)
+        if receipt.get("transport") != "link":
+            return ""
+        row = self.link_result(session_id, delivery_id)
+        phase = row.get("phase")
+        if phase in {"withdrawn", "refused", "lost"}:
+            return "unsent"  # the prompt journal was asked first
+        if phase == "submitted":
+            if row.get("conversation") not in (None, receipt.get("claude_session_id")):
+                return "lost"
+            # Another hook may still refuse the prompt; then the phase changes.
+            return "delivered" if time.time() - float(row.get("at") or 0) / 1000 > ENTERED_SECONDS else "waiting"
+        if phase in {"mixed", "failed", "unknown"}:
+            return "lost"
+        if self._process_gone(session_id):
+            return "unsent"
+        if phase == "queued" or time.time() < since + ENTERED_SECONDS:
+            return "waiting"
+        return "lost"
 
     def adopt_late(self, session_id: str, delivery_id: str, text: str, since: float) -> int | None:
         """Replay only this attempt. A matching manual prompt is not a receipt."""
@@ -416,7 +468,11 @@ class FastSender:
                 and type(seq) is int and seq > base):
             # The bounded journal can already have rotated past this proof.
             return seq
-        if receipt.get("transport") == "link" and self.withdrawn(session_id, delivery_id):
+        phase = self.link_result(session_id, delivery_id).get("phase") if receipt.get("transport") == "link" else ""
+        # The mod itself saw the text enter, or still sees it in Claude Code's
+        # queue: a turn may last for hours, and no clock overrules that.
+        late = float("inf") if phase in {"queued", "submitted", "lost"} else LATE_ACK_SECONDS
+        if phase in {"withdrawn", "refused"}:
             # The mod took this text back: the same words in the journal are
             # the person's own, not a receipt for it.
             return None
@@ -445,8 +501,8 @@ class FastSender:
                 if (row["seq"] <= base or row.get("claimed_by") not in (None, delivery_id)
                         or digest not in (row["prompt_sha256"], row.get("content_sha256"))
                         or type(observed) is not int or not 0 < start <= observed
-                        or observed - start > LATE_ACK_SECONDS * 1_000_000_000
-                        or not wall <= float(row.get("time") or 0) <= wall + LATE_ACK_SECONDS):
+                        or observed - start > late * 1_000_000_000
+                        or not wall <= float(row.get("time") or 0) <= wall + late):
                     continue
                 # An already claimed row is durable proof even if the process
                 # crashed before committing its receipt. Never infer an old
@@ -460,7 +516,8 @@ class FastSender:
                 else:
                     os.fsync(directory)
                 return row["seq"]
-        if receipt.get("queue_hint") and time.time() <= since + LATE_ACK_SECONDS:
+        if (receipt.get("transport") != "link" and receipt.get("queue_hint")
+                and time.time() <= since + LATE_ACK_SECONDS):
             raise Unproven(QUEUED_REASON)
         return None
 

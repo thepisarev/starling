@@ -23,7 +23,8 @@ STALE_SECONDS = 45.0
 ANSWER_SECONDS = 6.0
 CONTROL_SECONDS = 20.0
 COMPACT_SECONDS = 600.0
-FINAL = {"submitted", "withdrawn", "mixed", "refused", "failed", "unknown", "done"}
+# "queued" is not final: Claude Code holds the text and `submitted` follows.
+FINAL = {"submitted", "withdrawn", "mixed", "refused", "failed", "unknown", "lost", "done"}
 
 
 class LinkLost(Exception):

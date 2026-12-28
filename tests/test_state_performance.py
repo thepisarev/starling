@@ -136,6 +136,27 @@ class StatePerformanceTests(unittest.TestCase):
         self.assertEqual(self.state.attachment_next_wake("album", now=100.99), 101)
         self.assertIsNotNone(self.state.prepare_attachment_delivery("album", now=101))
 
+    def test_album_is_one_message_even_when_a_part_downloads_longer(self):
+        ids = []
+        for number in (1, 2):
+            self.state.enqueue_attachment("s", f"/p{number}", f"p{number}", "", number, media_group_id="g", now=100)
+            ids.append(self.state.attachment_items(session_id="s")[-1]["id"])
+        self.state._db.execute("UPDATE attachment_queue SET download_status='pending' WHERE id=?", (ids[1],))
+        self.state._db.commit()
+        self.assertIsNone(self.state.prepare_attachment_delivery("s", now=105))
+        self.state.finish_attachment_download(ids[1], now=106)
+        prompt = self.state.prepare_attachment_delivery("s", now=106)["prompt"]
+        self.assertIn("/p1", prompt)
+        self.assertIn("/p2", prompt)
+
+    def test_stuck_part_does_not_hold_the_album_forever(self):
+        for number in (1, 2):
+            self.state.enqueue_attachment("s", f"/p{number}", f"p{number}", "", number, media_group_id="g", now=100)
+        last = self.state.attachment_items(session_id="s")[-1]["id"]
+        self.state._db.execute("UPDATE attachment_queue SET download_status='pending' WHERE id=?", (last,))
+        self.state._db.commit()
+        self.assertNotIn("/p2", self.state.prepare_attachment_delivery("s", now=131)["prompt"])
+
     def test_delivery_pending_guard_rejects_removed_reassigned_and_completed(self):
         for index, disposition in enumerate(("remove", "reassign", "complete")):
             session = f"session-{index}"
