@@ -4413,6 +4413,23 @@ class Bridge(LiveState):
                 settled = True
         return settled
 
+    def _announced_compaction_is_off(self, session_id: str) -> bool:
+        """Claude Code announced an automatic compaction and is free without having made it.
+
+        It announces in the very second a turn ends, and then the status never changes
+        again. An automatic compaction runs inside a turn, so a free Claude makes none.
+        The mark names one announcement: a later /compact puts its own time in its place.
+        """
+        pending = self.state.get_setting(f"compact_pending:{session_id}")
+        if not pending or pending != self.state.get_setting(f"compact_automatic:{session_id}"):
+            return False
+        claude = ((self.live_owners or {}).get(session_id) or {}).get("claude") or {}
+        if time.time() <= float(pending) + 10 or not claude_is_free(claude):
+            return False
+        self.state.set_setting(f"compact_pending:{session_id}", "0")
+        logger.info("Compaction of %s was announced and not made", session_id)
+        return True
+
     def _compaction_holds_delivery(self, session_id: str) -> bool:
         """A paste during /compact is queued by Claude Code and acknowledged late."""
         try:
@@ -4430,6 +4447,8 @@ class Bridge(LiveState):
             changed = float(claude.get("statusUpdatedAt") or 0) / 1000
         except (TypeError, ValueError):
             changed = 0.0
+        if self._announced_compaction_is_off(session_id):
+            return False
         if claude_is_free(claude) and changed > started_at + 5:
             self.state.set_setting(f"compact_pending:{session_id}", "0")
             logger.warning("Compaction of %s ended without PostCompact; queue released", session_id)
@@ -7468,7 +7487,7 @@ class Bridge(LiveState):
         if time.time() - started_at > 1800:
             self.state.set_setting(f"compact_pending:{session_id}", "0")
             return False
-        return True
+        return not self._announced_compaction_is_off(session_id)
 
     @staticmethod
     def _normalize_control_value(value: str) -> str:
@@ -10240,12 +10259,17 @@ class Bridge(LiveState):
             if session_id and before is not None:
                 self.state.set_setting(f"compact_before:{session_id}", str(before))
             if session_id:
-                self.state.set_setting(f"compact_pending:{session_id}", str(time.time()))
+                pending = str(time.time())
+                self.state.set_setting(f"compact_pending:{session_id}", pending)
                 self.state.set_setting(f"compact_started:{session_id}",
                                        str(created_at or time.time()))
-            await self._compact_message(application.bot, session_id, title, before,
-                                        automatic=trigger != "manual", event_id=event_id,
-                                        event_created_at=created_at or None)
+                if trigger != "manual":
+                    self.state.set_setting(f"compact_automatic:{session_id}", pending)
+            # Claude Code announces an automatic compaction it may never make: the
+            # owner hears of it from PostCompact, once the conversation did shrink.
+            if trigger == "manual":
+                await self._compact_message(application.bot, session_id, title, before,
+                                            event_id=event_id, event_created_at=created_at or None)
             return True
 
         if event_name == "PostCompact":

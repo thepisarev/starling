@@ -497,15 +497,26 @@ class UiLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.bridge._compact_in_progress("s-one"))
         self.assertEqual(self.bridge.state.route_for_message(first.message_id), "s-one")
 
-    async def test_automatic_compaction_edit_failure_replaces_and_deletes_old(self):
-        self.status(90)
+    async def test_automatic_compaction_is_reported_only_once_it_happened(self):
+        """28.12: Claude Code announced one at 92 %, went on working and never compacted."""
+        self.status(92)
         await self.compact_event("PreCompact", "auto")
+        self.assertEqual(self.bot.sent, [])
+        self.assertTrue(self.bridge._compact_in_progress("s-one"))
+        self.status(3)
+        await self.compact_event("PostCompact", "auto")
+        self.assertEqual([item.text for item in self.bot.sent], ["✅ Автоматическая компакция: 92% → 3%"])
+        self.assertFalse(self.bridge._compact_in_progress("s-one"))
+
+    async def test_compaction_edit_failure_replaces_and_deletes_old(self):
+        self.status(90)
+        await self.compact_event("PreCompact")
         first = self.bot.sent[-1]
         self.bot.fail_edit = True
         self.status(20)
-        await self.compact_event("PostCompact", "auto")
+        await self.compact_event("PostCompact")
         self.assertEqual(len(self.bot.sent), 2)
-        self.assertEqual(self.bot.sent[-1].text, "✅ Автоматическая компакция: 90% → 20%")
+        self.assertEqual(self.bot.sent[-1].text, "✅ Компакция: 90% → 20%")
         self.assertIn(first.message_id, self.bot.deleted)
         self.assertEqual(self.bridge.state.route_for_message(self.bot.sent[-1].message_id), "s-one")
 

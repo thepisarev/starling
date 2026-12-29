@@ -101,6 +101,25 @@ class LateAckAndCompactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.starling.calls)
         self.assertEqual(self.bridge.state.get_setting("compact_pending:s-one"), "0")
 
+    async def test_an_automatic_compaction_announced_at_the_end_of_a_turn_holds_nothing(self):
+        """28.12: the announcement and the end of the turn shared one second."""
+        started = str(time.time() - 11)
+        for key in ("compact_pending", "compact_automatic"):
+            self.bridge.state.set_setting(f"{key}:s-one", started)
+        claude = {"status": "busy", "statusUpdatedAt": float(started) * 1000}
+        self.bridge.live_owners = {"s-one": {"claude": claude}}
+        self.assertTrue(self.bridge._compact_in_progress("s-one"))
+        await self.text(1, "сразу после ответа")
+        await self.drain()
+        self.assertFalse(self.starling.calls)  # a turn runs: it may be compacting
+        claude["status"] = "idle"
+        await self.drain()
+        self.assertTrue(self.starling.calls)
+        self.assertFalse(self.bridge._compact_in_progress("s-one"))
+        # /compact asked for later is a real one, whatever was announced before.
+        self.bridge.state.set_setting("compact_pending:s-one", str(time.time() - 12))
+        self.assertTrue(self.bridge._compact_in_progress("s-one"))
+
     async def test_idle_status_from_before_the_compaction_does_not_release(self):
         started = time.time() - 5
         self.bridge.state.set_setting("compact_pending:s-one", str(started))
