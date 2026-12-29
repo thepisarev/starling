@@ -474,10 +474,10 @@ class UiLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await self.bridge.watch(self.app)
         self.assertIn(999, self.bot.deleted)
 
-    async def compact_event(self, name, trigger="manual"):
+    async def compact_event(self, name, trigger="manual", **fields):
         await self.bridge._handle_event(self.app, name, {
             "hook_event_name": name, "_kzc_id": "s-one", "session_id": "uuid-one",
-            "trigger": trigger,
+            "trigger": trigger, **fields,
         }, titles={"s-one": "Scratch"})
 
     def status(self, percentage):
@@ -507,6 +507,15 @@ class UiLifecycleTests(unittest.IsolatedAsyncioTestCase):
         await self.compact_event("PostCompact", "auto")
         self.assertEqual([item.text for item in self.bot.sent], ["✅ Автоматическая компакция: 92% → 3%"])
         self.assertFalse(self.bridge._compact_in_progress("s-one"))
+
+    async def test_a_helper_compacting_itself_is_not_the_session(self):
+        """29.12: four helpers compacted; the owner read "30% → 31%" about the session."""
+        self.status(30)
+        for name in ("PreCompact", "PostCompact"):
+            await self.compact_event(name, "auto", agent_id="a54e6796c13cbe34d")
+        self.assertEqual(self.bot.sent, [])
+        self.assertFalse(self.bridge._compact_in_progress("s-one"))
+        self.assertIsNone(self.bridge.state.get_setting("compact_message:s-one"))
 
     async def test_compaction_edit_failure_replaces_and_deletes_old(self):
         self.status(90)

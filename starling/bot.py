@@ -10244,6 +10244,11 @@ class Bridge(LiveState):
                 self.state.set_setting(f"compact_pending:{session_id}", "0")
             return True
 
+        if event_name in {"PreCompact", "PostCompact"} and event.get("agent_id"):
+            # A helper compacts its own conversation under the session's id. The owner's
+            # one did not change: no card, no held queue, no proof for a sent /compact.
+            return True
+
         if event_name == "PreCompact":
             record = json.loads(self.state.get_setting(f"compact_message:{session_id}") or "{}")
             created_at = float(event.get("_created_at") or 0)
